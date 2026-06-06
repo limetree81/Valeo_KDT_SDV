@@ -12,6 +12,7 @@ setup(
         ("share/" + package_name, ["package.xml"]),
         ("share/" + package_name + "/config", glob("config/*.yaml")),
         ("share/" + package_name + "/launch", glob("launch/*.launch.py")),
+        ("share/" + package_name + "/dbc", glob("dbc/*.dbc")),
     ],
     install_requires=["setuptools"],
     zip_safe=True,
@@ -22,6 +23,8 @@ setup(
     entry_points={
         "console_scripts": [
             "can_bridge_node = valeo_can_bridge.can_bridge_node:main",
+            "can_uplink_node = valeo_can_bridge.can_uplink_node:main",
+            "ui_command_node = valeo_can_bridge.ui_command_node:main",
         ],
     },
 )

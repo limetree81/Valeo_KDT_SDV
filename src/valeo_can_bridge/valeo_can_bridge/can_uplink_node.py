@@ -1,0 +1,202 @@
+"""can_uplink_node — outbound (Jetson -> PC_UI) CAN transmitter.
+
+Sends the off-vehicle frames defined for the `Jeston` node in the DBC
+(0x100..0x10D, 0x1FF) using the shared CanCodec. Frames are transmitted at their
+DBC GenMsgCycleTime with a per-frame Alive counter that increments each send.
+
+Honesty rule: a frame is only put on the bus when it has at least one live input
+signal, and only if every required signal can be encoded in range. Signals with
+no data source stay at 0 and are documented as such; frames with no source at all
+are not transmitted (we do not invent values). See worklog / eng-notes.
+"""
+
+from collections import defaultdict
+
+import rclpy
+from rclpy.node import Node
+from nav_msgs.msg import Odometry
+from std_msgs.msg import Float32, Int32MultiArray
+
+from valeo_can_bridge.can_codec import CanCodec
+
+try:
+    import can
+except ImportError:  # pragma: no cover - ROS target dependency
+    can = None
+
+
+# All off-vehicle frames this node is responsible for (DBC `Jeston` senders).
+# Frames not in FRAME_BUILDERS have no input source yet -> intentionally unsent.
+TARGET_FRAMES = [
+    "Obstacle_Detection",   # 0x100
+    "Vehicle_Status",       # 0x101
+    "Realtime_KPI",         # 0x102
+    "System_Resource",      # 0x103
+    "Route_Status",         # 0x104
+    "Hardware_Info",        # 0x105
+    "Planning_Status",      # 0x106
+    "Perception_Validation",  # 0x107
+    "Map_Datum",            # 0x108
+    "Network_Status",       # 0x109
+    "Localization_Status",  # 0x10A
+    "Behavior_State",       # 0x10B
+    "Map_Info",             # 0x10C
+    "Ego_Pose",             # 0x10D
+    "Fail_Safe_Event",      # 0x1FF
+]
+
+
+class CanUplinkNode(Node):
+    def __init__(self):
+        super().__init__("can_uplink_node")
+
+        self.declare_parameter("can_interface", "socketcan")
+        self.declare_parameter("can_channel", "can1")  # single CANable bus (in/out shared)
+        self.declare_parameter("can_bitrate", 500000)
+        self.declare_parameter("dbc_path", "")  # empty -> bundled package DBC
+
+        self.interface = self.get_parameter("can_interface").value
+        self.channel = self.get_parameter("can_channel").value
+        self.bitrate = int(self.get_parameter("can_bitrate").value)
+        dbc_path = self.get_parameter("dbc_path").value
+
+        self.codec = CanCodec(dbc_path or None)
+        self.bus = None
+        self._alive = defaultdict(int)
+        self._warned = set()
+        self._last_tx = {}
+
+        # Cached latest inputs (None = no data received yet).
+        self._vehicle_speed_mps = None
+        self._infer_latency_ms = None
+        self._last_class_id = None
+
+        # Frames we have a live input source for.
+        self.frame_builders = {
+            "Vehicle_Status": self._build_vehicle_status,
+            "Realtime_KPI": self._build_realtime_kpi,
+            "Obstacle_Detection": self._build_obstacle_detection,
+        }
+        self.frames = {}
+        for name in self.frame_builders:
+            cyc = self.codec.cycle_time_ms(name)
+            self.frames[name] = {
+                "cycle_s": (cyc / 1000.0) if cyc else 0.1,
+                "counter": self.codec.counter_signal(name),
+                "builder": self.frame_builders[name],
+            }
+
+        self.create_subscription(Odometry, "/wheel/odom", self._on_wheel_odom, 10)
+        self.create_subscription(Float32, "/system_metrics", self._on_system_metrics, 10)
+        self.create_subscription(Int32MultiArray, "/detections", self._on_detections, 10)
+
+        unsourced = [n for n in TARGET_FRAMES if n not in self.frame_builders]
+        self.get_logger().info(
+            "can_uplink_node: no input source yet for " + ", ".join(unsourced)
+        )
+
+        self.open_bus()
+        self.create_timer(0.02, self._tick)  # 20ms master tick (covers 20/100/1000ms)
+
+    def open_bus(self):
+        if can is None:
+            self.get_logger().error("python-can is not installed.")
+            return
+        try:
+            self.bus = can.interface.Bus(
+                channel=self.channel, interface=self.interface, bitrate=self.bitrate
+            )
+            self.get_logger().info(f"uplink CAN opened on {self.channel} @ {self.bitrate}")
+        except Exception as exc:
+            self.get_logger().error(f"Failed to open {self.channel}: {exc}")
+
+    # --- input callbacks ---------------------------------------------------
+
+    def _on_wheel_odom(self, msg: Odometry):
+        self._vehicle_speed_mps = msg.twist.twist.linear.x
+
+    def _on_system_metrics(self, msg: Float32):
+        self._infer_latency_ms = msg.data
+
+    def _on_detections(self, msg: Int32MultiArray):
+        if msg.data:
+            self._last_class_id = int(msg.data[0])
+
+    # --- frame builders (return None when no live data) --------------------
+
+    def _build_vehicle_status(self):
+        if self._vehicle_speed_mps is None:
+            return None
+        sig = self.codec.zeros("Vehicle_Status")
+        sig["Vehicle_Speed"] = float(self._vehicle_speed_mps)
+        return sig  # Steering_Angle/Driving_State/Yolo_Mode/Control_Enable: no data (0)
+
+    def _build_realtime_kpi(self):
+        if self._infer_latency_ms is None:
+            return None
+        sig = self.codec.zeros("Realtime_KPI")
+        sig["Inference_Latency"] = max(0, min(65535, int(round(self._infer_latency_ms))))
+        return sig  # Gpu/CPU/Temp/Path_Error: no data (0)
+
+    def _build_obstacle_detection(self):
+        # /detections gives only [class_id, x_px, y_px]; Obstacle_Distance/Angle/
+        # Confidence have no source and Fail_Safe_Level is range 1..4 (cannot be 0).
+        # We will not fabricate a fail-safe level or a distance -> frame not sent.
+        return None
+
+    # --- transmit ----------------------------------------------------------
+
+    def _try_send(self, name: str) -> bool:
+        spec = self.frames[name]
+        sig = spec["builder"]()
+        if sig is None:
+            return False
+        counter = spec["counter"]
+        if counter is not None:
+            sig[counter] = self._alive[name]
+        try:
+            frame_id, data = self.codec.encode(name, sig)
+        except Exception as exc:
+            if name not in self._warned:
+                self.get_logger().warning(f"{name} not sent (encode failed): {exc}")
+                self._warned.add(name)
+            return False
+        try:
+            self.bus.send(can.Message(arbitration_id=frame_id, data=data, is_extended_id=False))
+        except Exception as exc:
+            self.get_logger().warning(f"CAN send {name} failed: {exc}")
+            return False
+        if counter is not None:
+            self._alive[name] = (self._alive[name] + 1) & 0xFF
+        return True
+
+    def _tick(self):
+        if self.bus is None:
+            return
+        now = self.get_clock().now()
+        for name, spec in self.frames.items():
+            last = self._last_tx.get(name)
+            due = last is None or (now - last).nanoseconds * 1e-9 >= spec["cycle_s"] - 1e-3
+            if due and self._try_send(name):
+                self._last_tx[name] = now
+
+    def destroy_node(self):
+        if self.bus is not None:
+            self.bus.shutdown()
+        super().destroy_node()
+
+
+def main(args=None):
+    rclpy.init(args=args)
+    node = CanUplinkNode()
+    try:
+        rclpy.spin(node)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        node.destroy_node()
+        rclpy.shutdown()
+
+
+if __name__ == "__main__":
+    main()
