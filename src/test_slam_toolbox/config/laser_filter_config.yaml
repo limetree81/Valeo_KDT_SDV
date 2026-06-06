@@ -1,0 +1,19 @@
+scan_to_scan_filter_chain:
+  ros__parameters:
+    # 필터 1: 너무 멀거나 너무 가까운 노이즈 제거 (예: 차량 몸체에 반사되는 잡음)
+    filter1:
+      name: range
+      type: laser_filters/LaserScanRangeFilter
+      params:
+        lower_threshold: 0.15  # 15cm보다 가까운 데이터는 차량 몸체라 생각하고 삭제
+        upper_threshold: 15.0  # 15m보다 먼 데이터는 신뢰도가 낮으므로 삭제
+        use_message_timestamp: false
+    # 필터 2: 공중에 혼자 덩그러니 튀어 있는 먼지/햇빛 잡음 제거 (Speckle Filter)
+    filter2:
+      name: speckle
+      type: laser_filters/LaserScanSpeckleFilter
+      params:
+        filter_type: 0        # 거리 기반 필터링
+        max_range: 10.0       # 10미터 이내에서 검사
+        max_range_difference: 0.04 # 이웃한 점과의 거리 차이가 4cm 이상 나면 잡음으로 판단
+        filter_window: 2      # 주변 점 2개와 비교
