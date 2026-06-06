@@ -16,6 +16,7 @@ import rclpy
 from rclpy.node import Node
 from nav_msgs.msg import Odometry
 from std_msgs.msg import Float32, Int32MultiArray
+from diagnostic_msgs.msg import DiagnosticStatus
 
 from valeo_can_bridge.can_codec import CanCodec
 
@@ -23,6 +24,10 @@ try:
     import can
 except ImportError:  # pragma: no cover - ROS target dependency
     can = None
+
+
+def _clamp(lo: int, hi: int, value) -> int:
+    return max(lo, min(hi, int(round(value))))
 
 
 # All off-vehicle frames this node is responsible for (DBC `Jeston` senders).
@@ -66,16 +71,22 @@ class CanUplinkNode(Node):
         self._warned = set()
         self._last_tx = {}
 
-        # Cached latest inputs (None = no data received yet).
+        # Cached latest inputs (None / empty = no data received yet).
         self._vehicle_speed_mps = None
         self._infer_latency_ms = None
         self._last_class_id = None
+        self._jetson_system = {}    # ram_percent, swap_percent, cpu_percent, gpu_percent, gpu_temp_c
+        self._jetson_network = {}   # wifi_rssi_dbm, network_status
+        self._jetson_hardware = {}  # jetson_model, orin_memory_gb
 
         # Frames we have a live input source for.
         self.frame_builders = {
             "Vehicle_Status": self._build_vehicle_status,
             "Realtime_KPI": self._build_realtime_kpi,
             "Obstacle_Detection": self._build_obstacle_detection,
+            "System_Resource": self._build_system_resource,
+            "Hardware_Info": self._build_hardware_info,
+            "Network_Status": self._build_network_status,
         }
         self.frames = {}
         for name in self.frame_builders:
@@ -89,6 +100,9 @@ class CanUplinkNode(Node):
         self.create_subscription(Odometry, "/wheel/odom", self._on_wheel_odom, 10)
         self.create_subscription(Float32, "/system_metrics", self._on_system_metrics, 10)
         self.create_subscription(Int32MultiArray, "/detections", self._on_detections, 10)
+        self.create_subscription(DiagnosticStatus, "/jetson/system", self._on_jetson_system, 10)
+        self.create_subscription(DiagnosticStatus, "/jetson/network", self._on_jetson_network, 10)
+        self.create_subscription(DiagnosticStatus, "/jetson/hardware", self._on_jetson_hardware, 10)
 
         unsourced = [n for n in TARGET_FRAMES if n not in self.frame_builders]
         self.get_logger().info(
@@ -122,6 +136,25 @@ class CanUplinkNode(Node):
         if msg.data:
             self._last_class_id = int(msg.data[0])
 
+    @staticmethod
+    def _kv_to_dict(msg: DiagnosticStatus) -> dict:
+        out = {}
+        for kv in msg.values:
+            try:
+                out[kv.key] = float(kv.value)
+            except (ValueError, TypeError):
+                pass
+        return out
+
+    def _on_jetson_system(self, msg: DiagnosticStatus):
+        self._jetson_system = self._kv_to_dict(msg)
+
+    def _on_jetson_network(self, msg: DiagnosticStatus):
+        self._jetson_network = self._kv_to_dict(msg)
+
+    def _on_jetson_hardware(self, msg: DiagnosticStatus):
+        self._jetson_hardware = self._kv_to_dict(msg)
+
     # --- frame builders (return None when no live data) --------------------
 
     def _build_vehicle_status(self):
@@ -132,17 +165,61 @@ class CanUplinkNode(Node):
         return sig  # Steering_Angle/Driving_State/Yolo_Mode/Control_Enable: no data (0)
 
     def _build_realtime_kpi(self):
-        if self._infer_latency_ms is None:
+        sysd = self._jetson_system
+        has_kpi = self._infer_latency_ms is not None or any(
+            k in sysd for k in ("gpu_percent", "cpu_percent", "gpu_temp_c")
+        )
+        if not has_kpi:
             return None
         sig = self.codec.zeros("Realtime_KPI")
-        sig["Inference_Latency"] = max(0, min(65535, int(round(self._infer_latency_ms))))
-        return sig  # Gpu/CPU/Temp/Path_Error: no data (0)
+        if self._infer_latency_ms is not None:
+            sig["Inference_Latency"] = _clamp(0, 65535, self._infer_latency_ms)
+        if "gpu_percent" in sysd:
+            sig["Gpu_Usage"] = _clamp(0, 100, sysd["gpu_percent"])
+        if "cpu_percent" in sysd:
+            sig["CPU_Usage"] = _clamp(0, 100, sysd["cpu_percent"])
+        if "gpu_temp_c" in sysd:
+            sig["Gpu_Temperature"] = _clamp(0, 125, sysd["gpu_temp_c"])
+        return sig  # Path_Error: no data (0)
 
     def _build_obstacle_detection(self):
         # /detections gives only [class_id, x_px, y_px]; Obstacle_Distance/Angle/
         # Confidence have no source and Fail_Safe_Level is range 1..4 (cannot be 0).
         # We will not fabricate a fail-safe level or a distance -> frame not sent.
         return None
+
+    def _build_system_resource(self):
+        sysd = self._jetson_system
+        if "ram_percent" not in sysd and "swap_percent" not in sysd:
+            return None
+        sig = self.codec.zeros("System_Resource")
+        if "ram_percent" in sysd:
+            sig["Ram_Usage"] = _clamp(0, 100, sysd["ram_percent"])
+        if "swap_percent" in sysd:
+            sig["Swap_Usage"] = _clamp(0, 100, sysd["swap_percent"])
+        return sig  # Session_Rate/Bus_Load/Can_Loss_Rate/Pi5_Status/Camera_Status: no data (0)
+
+    def _build_hardware_info(self):
+        hw = self._jetson_hardware
+        if not hw:
+            return None
+        sig = self.codec.zeros("Hardware_Info")
+        if "jetson_model" in hw:
+            sig["Jetson_Model"] = _clamp(0, 255, hw["jetson_model"])
+        if "orin_memory_gb" in hw:
+            sig["Orin_Memory_GB"] = _clamp(0, 255, hw["orin_memory_gb"])
+        return sig
+
+    def _build_network_status(self):
+        net = self._jetson_network
+        if not net:
+            return None
+        sig = self.codec.zeros("Network_Status")
+        if "wifi_rssi_dbm" in net:
+            sig["Wifi_Rssi_dBm"] = _clamp(-128, 127, net["wifi_rssi_dbm"])
+        if "network_status" in net:
+            sig["Network_Status"] = _clamp(0, 3, net["network_status"])
+        return sig  # Wifi_Ping_ms/Network_Loss_Rate: no data (0)
 
     # --- transmit ----------------------------------------------------------
 
