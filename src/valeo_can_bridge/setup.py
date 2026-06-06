@@ -26,6 +26,7 @@ setup(
             "can_uplink_node = valeo_can_bridge.can_uplink_node:main",
             "ui_command_node = valeo_can_bridge.ui_command_node:main",
             "jetson_telemetry_node = valeo_can_bridge.jetson_telemetry_node:main",
+            "behavior_fsm_node = valeo_can_bridge.behavior_fsm_node:main",
         ],
     },
 )
