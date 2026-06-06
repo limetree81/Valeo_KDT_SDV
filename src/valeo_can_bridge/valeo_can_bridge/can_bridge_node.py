@@ -66,6 +66,7 @@ class CanBridgeNode(Node):
         self.declare_parameter("right_count_per_wheel_rev", 752.0)
         self.declare_parameter("wheel_track_m", 0.58)
         self.declare_parameter("command_period_ms", 20)
+        self.declare_parameter("command_timeout_ms", 200)
 
         self.can_channel = self.get_parameter("can_channel").value
         self.can_bitrate = int(self.get_parameter("can_bitrate").value)
@@ -104,7 +105,17 @@ class CanBridgeNode(Node):
         self.latest_gyro_z = 0.0
         self.alive_counter = 0
 
+        # 0x010 holdover transmit: resend the latest command at a fixed period so
+        # the STM32 keeps receiving control frames, but fall back to a stop once
+        # the upstream goes stale (never mask the STM32 watchdog by repeating the
+        # last live command forever).
+        self.command_period_s = max(0.001, int(self.get_parameter("command_period_ms").value) / 1000.0)
+        self.command_timeout_s = max(0.0, int(self.get_parameter("command_timeout_ms").value) / 1000.0)
+        self._last_cmd = None
+        self._last_cmd_time = None
+
         self.open_can()
+        self.create_timer(self.command_period_s, self.tx_timer_callback)
 
     def open_can(self):
         if can is None:
@@ -250,26 +261,42 @@ class CanBridgeNode(Node):
         self.imu_pub.publish(msg)
 
     def cmd_callback(self, msg: Float32MultiArray):
-        if self.bus is None:
-            return
-
         data = list(msg.data)
         if len(data) < 4:
             self.get_logger().warning("/path_tracker/cmd requires [speed_mmps, steering_deg, state, flag]")
             return
 
-        target_speed_mmps = clamp_i16(int(round(data[0])))
-        target_steering_x100 = clamp_i16(int(round(data[1] * 100.0)))
-        driving_state = clamp_u8(int(round(data[2])))
-        control_flag = clamp_u8(int(round(data[3])))
+        # Store the latest command; the periodic timer holds it over on the bus.
+        self._last_cmd = (
+            int(round(data[0])),
+            int(round(data[1] * 100.0)),
+            int(round(data[2])),
+            int(round(data[3])),
+        )
+        self._last_cmd_time = self.get_clock().now()
 
+    def tx_timer_callback(self):
+        if self.bus is None or self._last_cmd is None:
+            return
+
+        age_s = (self.get_clock().now() - self._last_cmd_time).nanoseconds * 1e-9
+        speed_mmps, steering_x100, driving_state, control_flag = self._last_cmd
+
+        if age_s > self.command_timeout_s:
+            # Upstream went stale: stop holding over the live command and send a
+            # speed-0 stop instead (do not repeat the last live command forever).
+            speed_mmps = 0
+
+        self.send_control(speed_mmps, steering_x100, driving_state, control_flag)
+
+    def send_control(self, speed_mmps: int, steering_x100: int, driving_state: int, control_flag: int):
         payload = struct.pack(
             "<hhBBBB",
-            target_speed_mmps,
-            target_steering_x100,
-            driving_state,
+            clamp_i16(speed_mmps),
+            clamp_i16(steering_x100),
+            clamp_u8(driving_state),
             self.alive_counter,
-            control_flag,
+            clamp_u8(control_flag),
             0,
         )
         self.alive_counter = (self.alive_counter + 1) & 0xFF
