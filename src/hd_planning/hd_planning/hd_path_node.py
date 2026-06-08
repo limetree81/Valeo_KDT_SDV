@@ -17,6 +17,7 @@ import os
 
 import rclpy
 from rclpy.node import Node
+from rcl_interfaces.msg import ParameterDescriptor
 
 from geometry_msgs.msg import PoseStamped
 from nav_msgs.msg import Path
@@ -51,7 +52,18 @@ class HdPathNode(Node):
         self.declare_parameter("map_offset_xy", [0.0, 0.0])
         # Ordered centerline ids to concatenate into the route. Empty -> fallback
         # chaining (best-effort, no topology in the HD file). Default empty.
-        self.declare_parameter("route_link_ids", [])
+        # WIP / stub - SIL only, not hardware-verified.
+        # Bug: an empty-list default makes Humble infer PARAMETER_BYTE_ARRAY, so
+        # passing route_link_ids:=[<ints>] crashes on a type mismatch at declare.
+        # An explicit ParameterDescriptor(type=INTEGER_ARRAY) does NOT fix it here:
+        # rclpy re-infers the type from the empty-list value and overrides the
+        # descriptor type back to BYTE_ARRAY (verified on this box, Humble). The
+        # working fix that keeps the empty default while accepting an INTEGER_ARRAY
+        # override is dynamic_typing.
+        self.declare_parameter(
+            "route_link_ids", [],
+            ParameterDescriptor(dynamic_typing=True),
+        )
         # Endpoint-proximity threshold (m) for fallback chaining. No doc value;
         # 1.0 m is a loose default for "these two centerlines meet" given the HD
         # link vertices are coarse. Param so it can be tuned per area.
