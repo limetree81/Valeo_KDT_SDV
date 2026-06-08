@@ -17,6 +17,11 @@
   <exec_depend>tf2_ros</exec_depend>
 
   <test_depend>python3-pytest</test_depend>
+  <!-- WIP / stub - SIL only, not hardware-verified: full_sil integration test
+       composes hd_path_node + can_uplink_node (test_full_sil_loop.py). -->
+  <test_depend>hd_planning</test_depend>
+  <test_depend>valeo_can_bridge</test_depend>
+  <test_depend>python3-can</test_depend>
 
   <export>
     <build_type>ament_python</build_type>
