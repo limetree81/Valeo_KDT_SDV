@@ -10,11 +10,13 @@ no data source stay at 0 and are documented as such; frames with no source at al
 are not transmitted (we do not invent values). See worklog / eng-notes.
 """
 
+import math
 from collections import defaultdict
 
 import rclpy
 from rclpy.node import Node
 from nav_msgs.msg import Odometry
+from geometry_msgs.msg import PoseStamped
 from std_msgs.msg import Float32, Int32MultiArray
 from diagnostic_msgs.msg import DiagnosticStatus
 
@@ -28,6 +30,14 @@ except ImportError:  # pragma: no cover - ROS target dependency
 
 def _clamp(lo: int, hi: int, value) -> int:
     return max(lo, min(hi, int(round(value))))
+
+
+def _quat_to_yaw_deg(qx, qy, qz, qw) -> float:
+    """Planar yaw (deg, range -180..180) from a quaternion. WIP / stub - SIL only,
+    not hardware-verified."""
+    siny_cosp = 2.0 * (qw * qz + qx * qy)
+    cosy_cosp = 1.0 - 2.0 * (qy * qy + qz * qz)
+    return math.degrees(math.atan2(siny_cosp, cosy_cosp))
 
 
 # All off-vehicle frames this node is responsible for (DBC `Jeston` senders).
@@ -78,6 +88,10 @@ class CanUplinkNode(Node):
         self._jetson_system = {}    # ram_percent, swap_percent, cpu_percent, gpu_percent, gpu_temp_c
         self._jetson_network = {}   # wifi_rssi_dbm, network_status
         self._jetson_hardware = {}  # jetson_model, orin_memory_gb
+        # WIP / stub - SIL only, not hardware-verified: new localization/KPI inputs.
+        self._ego_pose = None       # (x_m, y_m, yaw_deg) from /ego_pose
+        self._route_progress_m = None  # /route_progress (m)
+        self._path_error_m = None   # /path_error (m); DBC Path_Error is in mm
 
         # Frames we have a live input source for.
         self.frame_builders = {
@@ -87,6 +101,9 @@ class CanUplinkNode(Node):
             "System_Resource": self._build_system_resource,
             "Hardware_Info": self._build_hardware_info,
             "Network_Status": self._build_network_status,
+            # WIP / stub - SIL only, not hardware-verified.
+            "Ego_Pose": self._build_ego_pose,
+            "Route_Status": self._build_route_status,
         }
         self.frames = {}
         for name in self.frame_builders:
@@ -103,6 +120,10 @@ class CanUplinkNode(Node):
         self.create_subscription(DiagnosticStatus, "/jetson/system", self._on_jetson_system, 10)
         self.create_subscription(DiagnosticStatus, "/jetson/network", self._on_jetson_network, 10)
         self.create_subscription(DiagnosticStatus, "/jetson/hardware", self._on_jetson_hardware, 10)
+        # WIP / stub - SIL only, not hardware-verified: localization/route/KPI inputs.
+        self.create_subscription(PoseStamped, "/ego_pose", self._on_ego_pose, 10)
+        self.create_subscription(Float32, "/route_progress", self._on_route_progress, 10)
+        self.create_subscription(Float32, "/path_error", self._on_path_error, 10)
 
         unsourced = [n for n in TARGET_FRAMES if n not in self.frame_builders]
         self.get_logger().info(
@@ -155,6 +176,18 @@ class CanUplinkNode(Node):
     def _on_jetson_hardware(self, msg: DiagnosticStatus):
         self._jetson_hardware = self._kv_to_dict(msg)
 
+    # WIP / stub - SIL only, not hardware-verified.
+    def _on_ego_pose(self, msg: PoseStamped):
+        p = msg.pose.position
+        q = msg.pose.orientation
+        self._ego_pose = (p.x, p.y, _quat_to_yaw_deg(q.x, q.y, q.z, q.w))
+
+    def _on_route_progress(self, msg: Float32):
+        self._route_progress_m = msg.data
+
+    def _on_path_error(self, msg: Float32):
+        self._path_error_m = msg.data
+
     # --- frame builders (return None when no live data) --------------------
 
     def _build_vehicle_status(self):
@@ -166,8 +199,10 @@ class CanUplinkNode(Node):
 
     def _build_realtime_kpi(self):
         sysd = self._jetson_system
-        has_kpi = self._infer_latency_ms is not None or any(
-            k in sysd for k in ("gpu_percent", "cpu_percent", "gpu_temp_c")
+        has_kpi = (
+            self._infer_latency_ms is not None
+            or self._path_error_m is not None
+            or any(k in sysd for k in ("gpu_percent", "cpu_percent", "gpu_temp_c"))
         )
         if not has_kpi:
             return None
@@ -180,7 +215,11 @@ class CanUplinkNode(Node):
             sig["CPU_Usage"] = _clamp(0, 100, sysd["cpu_percent"])
         if "gpu_temp_c" in sysd:
             sig["Gpu_Temperature"] = _clamp(0, 125, sysd["gpu_temp_c"])
-        return sig  # Path_Error: no data (0)
+        if self._path_error_m is not None:
+            # WIP / stub - SIL only, not hardware-verified. DBC Path_Error is mm
+            # (scale 1); hand the codec the physical mm value, no manual packing.
+            sig["Path_Error"] = self._path_error_m * 1000.0
+        return sig
 
     def _build_obstacle_detection(self):
         # /detections gives only [class_id, x_px, y_px]; Obstacle_Distance/Angle/
@@ -220,6 +259,31 @@ class CanUplinkNode(Node):
         if "network_status" in net:
             sig["Network_Status"] = _clamp(0, 3, net["network_status"])
         return sig  # Wifi_Ping_ms/Network_Loss_Rate: no data (0)
+
+    # WIP / stub - SIL only, not hardware-verified.
+    def _build_ego_pose(self):
+        if self._ego_pose is None:
+            return None
+        x, y, yaw_deg = self._ego_pose
+        sig = self.codec.zeros("Ego_Pose")
+        # Physical values straight to the codec; DBC scale (0.01 m, 0.1 deg) applies.
+        # Ego_X/Ego_Y are NOT clamped: the DBC range is +-327 m around the
+        # localization datum, so an out-of-range pose means ego is too far from the
+        # datum and must be referenced to a nearer one. We let codec.encode raise
+        # (strict) and surface it via _try_send's "encode failed" warning rather
+        # than silently clamping. Ego_Counter is incremented by _try_send.
+        sig["Ego_X"] = float(x)
+        sig["Ego_Y"] = float(y)
+        sig["Ego_Yaw"] = float(yaw_deg)  # atan2 already in [-180, 180]
+        return sig
+
+    # WIP / stub - SIL only, not hardware-verified.
+    def _build_route_status(self):
+        if self._route_progress_m is None:
+            return None
+        sig = self.codec.zeros("Route_Status")
+        sig["Route_Progress"] = float(self._route_progress_m)  # physical m, DBC scale 0.1
+        return sig  # Amcl_Error/Mission_Success/Route_State: no source -> 0 placeholder
 
     # --- transmit ----------------------------------------------------------
 
