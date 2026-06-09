@@ -1,0 +1,24 @@
+<?xml version="1.0"?>
+<!-- WIP / stub - SIL only, not hardware-verified, pending review -->
+<package format="3">
+  <name>lidar_perception</name>
+  <version>0.1.0</version>
+  <description>LiDAR DBSCAN obstacle clusterer (/scan -> /lidar_obstacles) for the Valeo autonomous car project (SIL stub, perception-team owned).</description>
+  <maintainer email="tpgus996@gmail.com">kimsehyun</maintainer>
+  <license>MIT</license>
+
+  <buildtool_depend>ament_python</buildtool_depend>
+
+  <exec_depend>rclpy</exec_depend>
+  <exec_depend>sensor_msgs</exec_depend>
+  <exec_depend>visualization_msgs</exec_depend>
+  <!-- DBSCAN core: numpy + scikit-learn (CPU only, project-report §3.4.2). -->
+  <exec_depend>python3-numpy</exec_depend>
+  <exec_depend>python3-sklearn</exec_depend>
+
+  <test_depend>python3-pytest</test_depend>
+
+  <export>
+    <build_type>ament_python</build_type>
+  </export>
+</package>
