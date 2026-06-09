@@ -3,7 +3,7 @@
 <package format="3">
   <name>lidar_perception</name>
   <version>0.1.0</version>
-  <description>LiDAR DBSCAN obstacle clusterer (/scan -> /lidar_obstacles) for the Valeo autonomous car project (SIL stub, perception-team owned).</description>
+  <description>LiDAR perception (CPU-only): DBSCAN obstacle clusterer (/scan -> /lidar_obstacles) and log-odds occupancy grid (/scan -> /occupancy_grid) for the Valeo autonomous car project (SIL stub, perception-team owned).</description>
   <maintainer email="tpgus996@gmail.com">kimsehyun</maintainer>
   <license>MIT</license>
 
@@ -12,6 +12,7 @@
   <exec_depend>rclpy</exec_depend>
   <exec_depend>sensor_msgs</exec_depend>
   <exec_depend>visualization_msgs</exec_depend>
+  <exec_depend>nav_msgs</exec_depend>
   <!-- DBSCAN core: numpy + scikit-learn (CPU only, project-report §3.4.2). -->
   <exec_depend>python3-numpy</exec_depend>
   <exec_depend>python3-sklearn</exec_depend>

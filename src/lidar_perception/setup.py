@@ -17,11 +17,12 @@ setup(
     zip_safe=True,
     maintainer="kimsehyun",
     maintainer_email="tpgus996@gmail.com",
-    description="LiDAR DBSCAN obstacle clusterer (SIL stub, perception-team owned).",
+    description="LiDAR perception: DBSCAN clusterer + log-odds occupancy grid (SIL stub, perception-team owned).",
     license="MIT",
     entry_points={
         "console_scripts": [
             "lidar_clusterer_node = lidar_perception.lidar_clusterer_node:main",
+            "occupancy_grid_node = lidar_perception.occupancy_grid_node:main",
         ],
     },
 )
