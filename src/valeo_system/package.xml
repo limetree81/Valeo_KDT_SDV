@@ -1,0 +1,35 @@
+<?xml version="1.0"?>
+<package format="3">
+  <name>valeo_system</name>
+  <version>0.1.0</version>
+  <description>Valeo 자율주행 시스템 통합 레이어: 단일 중앙 설정(system_params.yaml) +
+  마스터 런치(SIL/하드웨어) + 빠진 게이트 노드(lane_fusion, edge_optimizer,
+  kpi_logger, rear_monitor, perception_adapter). 기존 패키지는 재사용만 하고
+  수정하지 않는다.</description>
+  <maintainer email="tpgus996@gmail.com">kimsehyun</maintainer>
+  <license>MIT</license>
+
+  <buildtool_depend>ament_python</buildtool_depend>
+
+  <exec_depend>rclpy</exec_depend>
+  <exec_depend>std_msgs</exec_depend>
+  <exec_depend>diagnostic_msgs</exec_depend>
+  <exec_depend>python3-yaml</exec_depend>
+
+  <!-- 런치가 기동하는 기존 패키지(오버레이로 재사용) -->
+  <exec_depend>valeo_can_bridge</exec_depend>
+  <exec_depend>valeo_odom_bridge</exec_depend>
+  <exec_depend>hd_planning</exec_depend>
+  <exec_depend>vehicle_control</exec_depend>
+  <exec_depend>lidar_perception</exec_depend>
+  <exec_depend>yolo_tracking</exec_depend>
+  <exec_depend>sllidar_ros2</exec_depend>
+  <exec_depend>robot_localization</exec_depend>
+  <exec_depend>tf2_ros</exec_depend>
+
+  <test_depend>python3-pytest</test_depend>
+
+  <export>
+    <build_type>ament_python</build_type>
+  </export>
+</package>

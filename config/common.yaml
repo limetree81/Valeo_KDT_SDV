@@ -1,0 +1,186 @@
+# =============================================================================
+#  Valeo 자율주행 — 공통 설정 (common.yaml) : 시뮬레이션·하드웨어 공유 베이스
+# =============================================================================
+#  설정은 세 파일로 나뉜다:
+#    common.yaml  — 시뮬·하드웨어가 공유하는 모든 값(여기, 완전한 베이스).
+#    sim.yaml     — 시뮬레이션일 때만 다른 값(common 위에 덮어씀).
+#    hw.yaml      — 하드웨어일 때만 다른 값(common 위에 덮어씀).
+#  런치가 common 을 먼저 읽고 모드 파일(sim/hw)을 그 위에 병합한다:
+#    system_sil.launch.py -> common + sim   (하드웨어 불요)
+#    system.launch.py     -> common + hw    (실차)
+#
+#  → 시뮬과 하드웨어가 공유하는 값은 여기 common 한 곳만 고치면 둘 다 반영된다.
+#    모드별로만 다른 값은 sim.yaml / hw.yaml 에서 따로 적는다.
+#  편집 후 재빌드 불필요 — 런치가 절대경로를 직접 읽는다. 다시 launch 하면 적용.
+#
+#  표기: [실측]     = 실측으로 확정된 값.
+#        [확인필요] = 사람이 실측/협의로 확정해야 하는 값(임의값 금지).
+#        [문서고정] = docs(project-report/can-interface)에서 온 고정값. 바꾸지 말 것.
+#        [환경]     = 하드웨어·네트워크 환경에 맞춰 조정.
+#        [모드분리] = 시뮬/하드웨어가 다른 값 — 실제 값은 sim.yaml/hw.yaml 에서 덮어씀.
+#  근거 문서는 ~/team-guide/docs 아래. 절번호(§)는 project-report.md 기준.
+# =============================================================================
+
+shared:
+
+  # ---------------------------------------------------------------------------
+  # 1. 실행 모드
+  # ---------------------------------------------------------------------------
+  # [모드분리] sim/hw 표식 — 실제 값은 sim.yaml/hw.yaml 이 덮어쓴다(여기는 베이스 기본값).
+  #   sim : SIL — sil_vehicle_sim이 /ego_pose를 만드는 소프트웨어 루프(하드웨어 불요).
+  #   hw  : 실차 — 실제 LiDAR/카메라/CAN/GPS 사용.
+  run_mode: sim
+
+  # ---------------------------------------------------------------------------
+  # 2. 차량 제원  (아커만 조향 유아용 전동차)
+  # ---------------------------------------------------------------------------
+  # [실측] 축거(앞뒤 차축 거리). 실측값. Pure Pursuit 자전거모델과 sim이 함께 쓴다.
+  #   주의 — wheel_track_m(윤거, 좌우 거리)와 다른 양이다(축거 = 앞뒤 차축 거리).
+  wheelbase_m: 0.61
+  # [실측] 최대 조향각 한계. 실측값. Pure Pursuit 자전거모델 기준 '등가 조향각'이며,
+  #   CAN 명령각(0x010)이나 좌우 개별 바퀴각이 아니다.
+  max_steer_deg: 11.0
+  # [실측] 윤거(좌우 바퀴 거리). can_bridge_node 오도메트리 yaw 계산용.
+  #   전륜 윤거 0.48 m, 후륜 윤거 0.50 m(실측). 후륜 인코더 오도메트리 기준이라 0.50 m를 쓴다.
+  wheel_track_m: 0.50
+  # [환경] 운용 속도(목표). docs/00_project-overview: 3~5 km/h. 보수적 하단 3 km/h.
+  target_speed_mps: 0.833      # 3.0 km/h
+  # 목적지 정지 반경(m). docs 수치 없음 — 저속 정지 허용오차. [확인필요]
+  goal_radius_m: 0.3
+
+  # ---------------------------------------------------------------------------
+  # 3. CAN 버스
+  # ---------------------------------------------------------------------------
+  # [모드분리][환경] python-can 인터페이스. sim.yaml=virtual / hw.yaml=socketcan 으로 덮어씀.
+  can_interface: virtual
+  # [환경] 모든 CAN은 단일 CANable 버스 can1을 공유한다. can0은 사용하지 않는다.
+  #   아래 두 키는 '프레임 그룹' 구분용 라벨일 뿐, 물리 채널은 둘 다 can1이다.
+  #   차내 프레임(0x010 제어, 0x020/0x021 피드백) — can1.
+  can_channel_invehicle: can1
+  # 차외 프레임(0x100~0x10D 텔레메트리, 0x200/0x201 UI) — 동일 버스 can1.
+  can_channel_outvehicle: can1
+  # [문서고정] 500 kbps (docs/03_architecture, 02_can-interface).
+  can_bitrate: 500000
+  # [확인필요] 0x010 E-Stop 단일 송신자: "ui_command" 또는 "can_bridge".
+  #   둘 다 can1에 0x010을 보내면 중복 — 송승민 확정 필요(project-status §5).
+  estop_sender: ui_command
+
+  # ---------------------------------------------------------------------------
+  # 4. 위치 추정 (robot_localization 이중 EKF + GPS ENU)
+  # ---------------------------------------------------------------------------
+  # [환경] EKF 구성: "dual"(local odom→base + global map→odom, GPS 포함) / "local_only".
+  ekf_mode: dual
+  # [확인필요] 실차 /ego_pose 소스: odom_to_ego_node가 이 Odometry를 PoseStamped로
+  #   변환해 계획/제어에 공급한다. dual이면 /odometry/global(map), local_only이면
+  #   /odometry/filtered(odom). 단 EKF map 프레임과 hd_path 로컬 프레임 정합(datum)은
+  #   별도 과제(README §부족한 것).
+  ego_pose_source: /odometry/global
+  # [환경] GPS 시리얼 포트/보레이트 (MicoAir M10, CP2102 USB-TTL).
+  gps_port: /dev/ttyUSB0
+  gps_baud: 115200
+  # [확인필요] 대구 지역 자기편차. pivot 문서 "약 9°W 내외". 부호·정밀값 확정 필요.
+  magnetic_declination_deg: -9.0
+  # [문서고정] ENU 규약 yaw 오프셋 π/2 (navigation-pivot).
+  yaw_offset_enu_rad: 1.5708
+  # [확인필요] HD 지도 정합 원점(datum, 0x108). null = 첫 GPS fix로 자동 설정.
+  #   수동 고정 시 [위도, 경도, 고도] 입력. (project-status §c, pivot)
+  datum_lat: null
+  datum_lon: null
+  datum_alt: null
+
+  # ---------------------------------------------------------------------------
+  # 5. HD 차로 중심선 경로  (Tier 3 — 게이팅)
+  # ---------------------------------------------------------------------------
+  # [확인필요] HD 정밀도로지도 사용 여부(go/no-go). false면 teach-and-repeat로 강등.
+  #   navigation-pivot 결정규칙: "데모/AI 코어를 위협하면 한 단계 얕게".
+  hd_map_enabled: true
+  # [환경] HD 맵(ENU json) 경로.
+  map_path: ~/maps/testarea_all_enu.json
+  # [확인필요] 주행할 차로 중심선 링크 id(들). 변경 시 map_offset_xy 재산출 필요.
+  route_link_ids: [83485]
+  # [확인필요] HD좌표→로컬프레임 오프셋 = -(route 시작점). DBC ±327m 범위 유지용.
+  #   route_link_ids가 바뀌면 오프라인 재계산(손으로 임의값 넣지 말 것).
+  #   기본값은 route 83485 시작점 기준(full_sil.launch와 동일).
+  map_offset_xy: [-1719.6452, -156.3222]
+  # SIL 초기 자세 [x, y, yaw(rad)] — route 83485 시작 접선. [확인필요: route별]
+  initial_pose_xy_yaw: [0.0, 0.0, 0.2111]
+
+  # ---------------------------------------------------------------------------
+  # 6. 인지 — LiDAR / 카메라
+  # ---------------------------------------------------------------------------
+  # [문서고정] DBSCAN (§3.4.2). 튜닝 가능하나 docs 기본값.
+  dbscan_eps: 0.3
+  dbscan_min_samples: 5
+  # [문서고정] 점유 그리드 (§3.4.4).
+  occupancy_resolution_m: 0.05
+  occupancy_l_occ: 0.85
+  occupancy_l_free: -0.40
+  occupancy_clip: 5.0
+  # [확인필요] 점유 그리드 창 크기(m). docs 수치 없음 — 차속·시야 보고 조정.
+  occupancy_size_m: 10.0
+  # [환경] 전방 카메라 (IMX708 CSI / v4l2).
+  #   주의: 기존 camera_node.py는 cv2.VideoCapture(0) 등 값을 하드코딩하고 ROS
+  #   파라미터를 읽지 않는다(기존 코드 수정 금지). 아래 값은 문서/참고용이며 실제
+  #   변경은 camera_node 담당(장현근)이 처리해야 한다. [확인필요]
+  camera_device: 0
+  camera_width: 640
+  camera_height: 480
+  camera_fps: 30
+  # [환경] RPLIDAR C1 시리얼 (docs/03: UART 460800bps). GPS가 ttyUSB0이라 기본 분리.
+  lidar_serial_port: /dev/ttyUSB1
+  lidar_serial_baudrate: 460800
+
+  # ---------------------------------------------------------------------------
+  # 7. 비전 차선 (lane_fusion — Pi5에서 UDP 수신)  [Tier 1 코어]
+  # ---------------------------------------------------------------------------
+  # [환경] Pi5 좌/우 차선 편차 UDP 포트 (docs/03 네트워크: 9001/9002).
+  lane_udp_port_left: 9001
+  lane_udp_port_right: 9002
+  # [확인필요] UDP 패킷 포맷. docs는 "편차값+신뢰도, 8바이트/패킷"만 명시.
+  #   Pi5 측 구현 미확인 — 실제 바이트 레이아웃을 Pi5 담당과 확정해야 한다.
+  #   기본 가정: little-endian float32 deviation_px + float32 confidence (8바이트).
+  lane_packet_format: "<ff"
+  # [확인필요] 차선 추종을 제어에 반영할지. lane_fusion 검증 전 false 유지.
+  use_lane_correction: false
+  # [확인필요] 횡방향 제어 게인(rad per m) 및 중앙선 기준 우측 오프셋(m).
+  #   pivot: "중앙선에서 일정 오프셋 우측 유지". 튜닝 전 0(무효).
+  lane_correction_gain: 0.0
+  lane_center_offset_m: 0.0
+  # [확인필요] 차선 픽셀편차→미터 환산(픽셀당 m). Pi5 BEV 캘리브레이션 의존.
+  lane_px_to_m: 0.0
+
+  # ---------------------------------------------------------------------------
+  # 8. 안전 — 운영모드 FSM (behavior_fsm)  [§3.5.2 문서고정 임계값]
+  # ---------------------------------------------------------------------------
+  fsm_to_light_gpu_pct: 85.0       # GPU>85% AND 추론>150ms -> Light
+  fsm_to_light_latency_ms: 150.0
+  fsm_to_lidar_gpu_pct: 95.0       # GPU>95% AND 추론>300ms -> AI 배제
+  fsm_to_lidar_latency_ms: 300.0
+  fsm_scan_timeout_ms: 500.0       # /scan 500ms 끊김 -> 정지
+  fsm_camera_timeout_ms: 200.0     # 카메라 200ms 끊김 -> LiDAR 단독
+
+  # ---------------------------------------------------------------------------
+  # 9. AI 동적 최적화 (edge_optimizer -> /model_mode)  [§3.5.1]
+  # ---------------------------------------------------------------------------
+  # FSM과 동일 임계 사용. /model_mode: "heavy"/"light"/"lidar_only".
+  # 동적 해상도 단계 (§3.5.1: 정상 640 / 과부하 416 / 심각 320). [문서고정]
+  edge_res_normal: 640
+  edge_res_overload: 416
+  edge_res_critical: 320
+
+  # ---------------------------------------------------------------------------
+  # 10. 모니터링 — KPI 로거 (rosbag2/CSV)
+  # ---------------------------------------------------------------------------
+  # [환경] CSV 출력 디렉터리.
+  kpi_log_dir: ~/valeo_kpi_logs
+  kpi_log_period_s: 0.5
+  # 후방 모니터 UDP 포트 (docs/03: 9003). [환경]
+  rear_monitor_udp_port: 9003
+
+  # ---------------------------------------------------------------------------
+  # 11. 토픽/프레임 이름  (기본 유지 — 노드 간 합의된 경계)
+  # ---------------------------------------------------------------------------
+  frame_map: map
+  frame_odom: odom
+  frame_base: base_link
+  frame_laser: laser
