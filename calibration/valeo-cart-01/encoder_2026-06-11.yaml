@@ -1,0 +1,28 @@
+# 캘리브레이션 산출물 — 휠 오도메트리 스케일
+# 차량: valeo-cart-01  (★ vehicle_id는 코드/DBC에 없음 → placeholder. TODO(verify))
+# 측정일: 2026-06-11   (1m 직진 캘리브레이션)
+# -----------------------------------------------------------------------------
+# 이것은 '캘리브레이션(측정된 물리값)'이지 '튜닝(선택한 설정)'이 아니다.
+# 실제 코드 정본: src/valeo_odom_bridge/valeo_odom_bridge/can_odom_bridge.py:16-17
+#   (이 yaml은 그 상수의 스냅샷. 코드는 아직 이 파일을 읽지 않음 — TODO(post-demo).)
+# =============================================================================
+
+vehicle_id: valeo-cart-01          # [확인필요] placeholder — 실 차량식별자 미정
+calibrated_on: 2026-06-11
+method: "1m 직진 실측 보정 (1m straight-line calibration)"
+
+wheel_diameter_m: 0.234            # π×0.234 가 둘레 — 코드 주석 근거
+calibration_factor: 1.139         # 1m 실측으로 산출한 보정계수 (좌/우 공통)
+
+# 좌/우 바퀴 카운트당 이동거리 (m/count). 좌우 counts/rev가 달라 값이 다르다.
+left:
+  m_per_count: 0.00012411          # = π×0.234 / 6746 × 1.139  (can_odom_bridge.py:16)
+  counts_per_rev: 6746
+right:
+  m_per_count: 0.00012624          # = π×0.234 / 6633 × 1.139  (can_odom_bridge.py:17)
+  counts_per_rev: 6633
+
+# 엔코더 원천: STM32 17PPR Hall 모터 엔코더, 누적 int32 카운트(DBC BO_32 주석).
+encoder_source: "STM32 17PPR Hall, signed int32 cumulative (DBC STM32_Encoder_Feedback 0x020)"
+
+note: "세션/장소마다 드리프트 → 현장 도착 시 1m 재측정하고 새 파일(=새 보정셋 버전)로 남길 것."

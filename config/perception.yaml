@@ -1,0 +1,78 @@
+# SNAPSHOT (문서용). 코드는 아직 이 파일을 읽지 않음.
+# 코드가 이 yaml에서 읽도록 하는 리팩터는 데모 후. TODO(post-demo).
+# =============================================================================
+#  인지(YOLO26 / 거리추정 / LiDAR) 현재 값 스냅샷
+# -----------------------------------------------------------------------------
+#  인지 모듈은 perception 담당(장현근·노경덕) 소유. 이 파일은 그들의 코드에
+#  지금 박혀 있는 값을 한 장으로 보기 위한 문서일 뿐, 코드를 대체하지 않는다.
+#  출처:
+#    - YOLO 동적 전환(FPS): src/yolo_tracking/yolo_tracking/yolo26_detector_test.py
+#    - YOLO 통합/거리추정 : src/yolo_tracking/yolo_tracking/yolo26_detector.py
+#    - 모델모드/해상도/임계: ~/ros2_ws/config/common.yaml
+# =============================================================================
+
+yolo:
+  # 3단계 모드. /model_mode: heavy / light / lidar_only.
+  models:
+    heavy: sINT8.engine          # 출처: yolo26_detector_test.py:98
+    light: nINT8.engine          # 출처: yolo26_detector_test.py:109
+    lidar_only: null             # 모델 없음(LiDAR 단독) — yolo26_detector.py:49
+  conf_threshold: 0.15           # 추론 conf — yolo26_detector_test.py:68
+
+  # --- 전환 메커니즘 (현재 코드에 두 경로가 공존) --------------------------
+  # (A) 인지 노드 자체 FPS 기반 전환 (yolo26_detector_test.py)
+  #     최근 15프레임 평균 FPS로 스스로 승격/대피. 전환 후 3초 쿨다운 고정.
+  self_switch_fps:
+    fps_avg_window_frames: 15    # deque(maxlen=15) — yolo26_detector_test.py:34
+    switch_cooldown_s: 3.0       # 전환 후 고정 — yolo26_detector_test.py:36
+    light_to_heavy_fps_ge: 45.0  # Light→Heavy 승격 임계 — :91
+    heavy_to_light_fps_lt: 28.0  # Heavy→Light 대피 임계 — :103
+    # 주: 회의 메모의 "명령 3초 두절 시 자체 FPS 전환"은 위 3초 쿨다운/15프레임
+    #     평균과 연결되는 서술. 명령 두절 감지 로직 위치는 perception 담당 확인. TODO(verify).
+  # (B) edge_optimizer가 GPU%/추론지연으로 /model_mode 발행 (common.yaml §3.5.1)
+  resource_switch:               # 출처: common.yaml:208-213 (behavior_fsm와 동일 임계)
+    to_light_gpu_pct: 85.0       # GPU>85% AND 추론>150ms → Light
+    to_light_latency_ms: 150.0
+    to_lidar_gpu_pct: 95.0       # GPU>95% AND 추론>300ms → AI 배제(lidar_only)
+    to_lidar_latency_ms: 300.0
+  # 동적 입력 해상도 단계 [문서고정] — common.yaml:224-226
+  input_resolution:
+    normal: 640
+    overload: 416
+    critical: 320
+
+distance_estimation:
+  # 단안 카메라 거리추정. 코드는 '초점 상수(focal) + 알려진 객체 치수' 핀홀 공식.
+  #   출처: yolo26_detector.py:33-38, :151-156
+  focal_length_px: 716.0         # 렌즈 고유 초점 상수 — :33
+  person_width_cm: 50.0          # 보행자 어깨폭 가정 — :35
+  person_height_cm: 170.0        # 보행자 키 가정 — :36
+  car_height_cm: 150.0           # 차량 높이 가정 — :38
+  methods_take_min: true         # 가로폭/높이 등 방식의 최솟값 사용 — :151-156
+  min_distance_clamp_m: 0.5      # 0.5m 단위 안정화 스텝 + 하한 — :77, :156
+  edge_ignore: true              # 화면 가장자리 박스는 inf 처리(무시) — :117,:147
+  # 주: 회의 메모의 "카메라 50cm 높이 접지점 공식"은 현재 코드 파일과 불일치 —
+  #     이 파일은 focal+치수 핀홀을 쓴다. 접지점/근거리 LiDAR 보정 코드 위치는
+  #     perception 담당 확인 필요. TODO(verify).
+
+camera:
+  # ⚠️ camera_node.py는 cv2.VideoCapture(0) 등을 하드코딩하고 ROS 파라미터를
+  #    읽지 않는다(common.yaml:167-170). 아래는 문서/참고값일 뿐 실제 변경은
+  #    camera_node 담당(장현근)이 처리. [확인필요]
+  device: 0                      # common.yaml:171
+  width: 640
+  height: 480
+  fps: 30
+
+lidar:
+  # DBSCAN 클러스터링 [문서고정] — common.yaml:158-159
+  dbscan_eps: 0.3
+  dbscan_min_samples: 5
+  # 점유 그리드 [문서고정] — common.yaml:161-166
+  occupancy_resolution_m: 0.05
+  occupancy_l_occ: 0.85
+  occupancy_l_free: -0.40
+  occupancy_clip: 5.0
+  occupancy_size_m: 10.0         # [확인필요]
+  # RPLIDAR C1 시리얼 — common.yaml:176-177
+  serial_baudrate: 460800

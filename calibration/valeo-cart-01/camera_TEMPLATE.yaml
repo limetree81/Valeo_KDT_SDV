@@ -1,0 +1,32 @@
+# 캘리브레이션 산출물(템플릿) — 전방 카메라 intrinsics/extrinsics
+# 차량: valeo-cart-01  (★ vehicle_id placeholder. TODO(verify))
+# -----------------------------------------------------------------------------
+# repo에 전체 intrinsics/extrinsics 파일이 없어 템플릿으로 둔다.
+# 현재 코드에 존재하는 유일한 캘리브 상수는 단안 거리추정용 초점상수 하나뿐:
+#   FOCAL_LENGTH = 716.0 px  (src/yolo_tracking/yolo_tracking/yolo26_detector.py:33)
+# 나머지는 실측/체커보드 캘리브 후 채울 것. 임의 숫자 금지(TODO).
+# =============================================================================
+
+vehicle_id: valeo-cart-01          # [확인필요] placeholder
+calibrated_on: null                # TODO(verify) 캘리브 수행일
+
+# 거리추정에 실제로 쓰이는 값(코드 존재):
+distance_focal_length_px: 716.0    # yolo26_detector.py:33
+
+# --- 아래는 템플릿. 체커보드 캘리브 후 채움. TODO ---------------------------
+intrinsics:
+  fx: null   # TODO
+  fy: null   # TODO
+  cx: null   # TODO
+  cy: null   # TODO
+  distortion: []   # TODO (k1,k2,p1,p2,k3)
+  image_size: [640, 480]   # camera_node 하드코딩값(common.yaml:172-173) 참조
+
+extrinsics:
+  # 카메라 장착 위치/자세(base_link 기준). 회의 메모상 카메라 높이 ~50cm 언급 —
+  # 실측 후 확정. TODO(verify).
+  mount_height_m: null   # TODO(verify) (메모: ~0.5m)
+  translation_xyz_m: [null, null, null]   # TODO
+  rotation_rpy_deg: [null, null, null]    # TODO
+
+note: "세션/조명 바뀌면 화이트밸런스/노출 재확인. 본 파일은 차량+날짜 단위 버전 산출물."

@@ -1,0 +1,76 @@
+# SNAPSHOT (문서용). 코드는 아직 이 파일을 읽지 않음.
+# 코드가 이 yaml에서 읽도록 하는 리팩터는 데모 후. TODO(post-demo).
+# =============================================================================
+#  제어(Pure Pursuit / PID / 행동 FSM / 차선 게이트) 현재 값 스냅샷
+# -----------------------------------------------------------------------------
+#  제어·내비 모듈은 담당(금경훈) 소유. 실제 정본은 ~/ros2_ws/config/common.yaml
+#  (런타임 편집)이며, 이 파일은 그 값들을 제어 관점에서 한 장으로 모은 문서다.
+#  대부분 [확인필요]/SIL 튜닝값 — 실차 검증 전. 출처는 common.yaml 줄번호로 표기.
+# =============================================================================
+
+vehicle:
+  wheelbase_m: 0.583             # [실측] 축거 — common.yaml:39
+  max_steer_deg: 11.0            # [실측] 등가 조향각 한계 — common.yaml:42
+  wheel_track_m: 0.50            # [실측] 후륜 윤거 — common.yaml:45
+  target_speed_mps: 0.833        # 3.0 km/h — common.yaml:47
+
+pure_pursuit:
+  lookahead_min_m: 0.8           # [SIL실측] — common.yaml:63
+  lookahead_max_m: 1.2           # common.yaml:64
+  goal_radius_m: 0.3             # 정지 반경 [확인필요] — common.yaml:49
+  slow_radius_m: 2.0             # 접근 감속 램프 [확인필요] — common.yaml:52
+  min_speed_mps: 0.2             # common.yaml:53
+  # 경로: HD 차로 중심선 기준(route_link_ids=[112525]) — common.yaml:145
+
+pid_cte:
+  # Pure Pursuit 횡오차 잔차 보정용. 무잡음 SIL에선 잔차 없어 기본 0(순수 PP).
+  #   부호: cte 왼쪽+, 트림 -cte 방향. [확인필요] 실차 튜닝. 출처: common.yaml:57-59
+  kp: 0.0
+  ki: 0.0
+  kd: 0.0
+
+obstacle_gate:
+  # /detections(YOLO 단안 거리) 기준 소프트 정지. 히스테리시스(release>stop).
+  #   출처: common.yaml:67-77
+  stop_distance_m: 2.0
+  release_distance_m: 3.0        # 회의 메모의 "전방 3m 회피거리"에 해당
+  confidence_threshold: 0.4
+  detection_timeout_s: 0.4       # 탐지 두절 fail-safe(yolo 10Hz 4주기)
+  lidar_corridor_half_width_m: 0.45
+  lidar_timeout_s: 1.0
+
+maneuver_fsm:
+  # 회피 기동(NUDGE=차로 내 / OVERTAKE=차선 넘음). 판정=게이트, 실행=pure_pursuit.
+  #   전부 SIL 튜닝값 — 실차 미검증 [확인필요]. 출처: common.yaml:81-90
+  side: left
+  nudge_offset_m: 0.6
+  overtake_offset_m: 1.0
+  ramp_m: 2.5
+  clear_after_m: 1.0
+  nudge_range_m: 5.0
+  overtake_range_m: 8.0
+  bubble_long_m: 0.6
+  bubble_half_m: 0.30
+  min_trigger_dist_m: 1.5
+
+behavior_fsm_safety:
+  # 운영모드 FSM 안전 타임아웃 [§3.5.2 문서고정] — common.yaml:208-217
+  scan_timeout_ms: 500.0         # /scan 끊김 → 정지
+  camera_timeout_ms: 200.0       # 카메라 끊김 → LiDAR 단독
+  obstacle_input_timeout_s: 1.0
+  event_log_csv: ~/valeo_kpi_logs/disengagements.csv
+
+lane_gate:
+  # 비전 차선 추종 + 차로 방어 게이트(점자블록 오검출 방지).
+  #   배선은 ARM이나 gain=0이라 조향 권한 0(실차에서 ros2 param set으로 라이브 튜닝).
+  #   기하 게이트(위치/두께/직진성)는 lane_fusion.py / Pi config 소유 — 수치는 그쪽 정본.
+  #   출처: common.yaml:188-203
+  use_lane_correction: true
+  correction_gain: 0.0           # [확인필요] 현재 0 = 무효
+  dev_timeout_s: 0.5
+  center_offset_m: 0.0
+  centered_distance_mm: 1190.0   # 중앙 정렬 시 차-측면→차선 거리
+  min_conf: 60                   # 신뢰도 게이트
+  stale_after_ms: 120.0
+  hold_timeout_ms: 300.0
+  max_lateral_speed_mmps: 1500.0 # 슬루레이트 제한(글리치 클램프)
