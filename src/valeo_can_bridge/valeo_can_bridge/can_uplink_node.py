@@ -17,7 +17,7 @@ import rclpy
 from rclpy.node import Node
 from nav_msgs.msg import Odometry
 from geometry_msgs.msg import PoseStamped
-from std_msgs.msg import Float32, Int32MultiArray
+from std_msgs.msg import Float32, Float32MultiArray, String
 from diagnostic_msgs.msg import DiagnosticStatus
 
 from valeo_can_bridge.can_codec import CanCodec
@@ -80,11 +80,22 @@ class CanUplinkNode(Node):
         self._alive = defaultdict(int)
         self._warned = set()
         self._last_tx = {}
+        # 0x103 Bus_Load/Can_Loss_Rate 산출용 TX 회계 — 이 노드 송신분 한정.
+        #   주의: 차내 프레임(can_bridge)·수신은 못 본다 → Bus_Load는 '업링크 TX 부하
+        #   추정치'(전체 버스 점유율의 하한). 측정값이며 지어낸 값 아님.
+        self._tx_attempts = 0
+        self._tx_failures = 0
+        self._tx_bits = 0
+        self._busload_t0 = None  # 마지막 산출 시각(첫 build 때 설정)
 
         # Cached latest inputs (None / empty = no data received yet).
         self._vehicle_speed_mps = None
         self._infer_latency_ms = None
         self._last_class_id = None
+        self._detection_distance_m = None   # float, meters
+        self._detection_confidence = None   # float, 0..100 %
+        self._detection_fail_safe = None    # int, 1..4 (mode_level; mapping TBD)
+        self._yolo_mode = None              # str: "heavy"/"light"/"lidar_only"
         self._jetson_system = {}    # ram_percent, swap_percent, cpu_percent, gpu_percent, gpu_temp_c
         self._jetson_network = {}   # wifi_rssi_dbm, network_status
         self._jetson_hardware = {}  # jetson_model, orin_memory_gb
@@ -92,6 +103,12 @@ class CanUplinkNode(Node):
         self._ego_pose = None       # (x_m, y_m, yaw_deg) from /ego_pose
         self._route_progress_m = None  # /route_progress (m)
         self._path_error_m = None   # /path_error (m); DBC Path_Error is in mm
+        self._behavior_state = None  # /behavior_state name (behavior_fsm_node)
+        # DBC VAL_ Behavior_Mode: name -> code (never hand-copied).
+        self._behavior_code = {}
+        for sig in self.codec.message("Behavior_State").signals:
+            if sig.name == "Behavior_Mode" and sig.choices:
+                self._behavior_code = {str(v): int(k) for k, v in sig.choices.items()}
 
         # Frames we have a live input source for.
         self.frame_builders = {
@@ -104,7 +121,10 @@ class CanUplinkNode(Node):
             # WIP / stub - SIL only, not hardware-verified.
             "Ego_Pose": self._build_ego_pose,
             "Route_Status": self._build_route_status,
+            "Behavior_State": self._build_behavior_state,
         }
+        # 0x1FF는 이벤트 프레임(GenMsgCycleTime 0) — 주기 송신이 아니라
+        # /fail_safe_event 수신 즉시 1회 송신한다(아래 _on_fail_safe_event).
         self.frames = {}
         for name in self.frame_builders:
             cyc = self.codec.cycle_time_ms(name)
@@ -116,7 +136,8 @@ class CanUplinkNode(Node):
 
         self.create_subscription(Odometry, "/wheel/odom", self._on_wheel_odom, 10)
         self.create_subscription(Float32, "/system_metrics", self._on_system_metrics, 10)
-        self.create_subscription(Int32MultiArray, "/detections", self._on_detections, 10)
+        self.create_subscription(Float32MultiArray, "/detections", self._on_detections, 10)
+        self.create_subscription(String, "/yolo_mode", self._on_yolo_mode, 10)
         self.create_subscription(DiagnosticStatus, "/jetson/system", self._on_jetson_system, 10)
         self.create_subscription(DiagnosticStatus, "/jetson/network", self._on_jetson_network, 10)
         self.create_subscription(DiagnosticStatus, "/jetson/hardware", self._on_jetson_hardware, 10)
@@ -124,8 +145,12 @@ class CanUplinkNode(Node):
         self.create_subscription(PoseStamped, "/ego_pose", self._on_ego_pose, 10)
         self.create_subscription(Float32, "/route_progress", self._on_route_progress, 10)
         self.create_subscription(Float32, "/path_error", self._on_path_error, 10)
+        self.create_subscription(String, "/behavior_state", self._on_behavior_state, 10)
+        self.create_subscription(DiagnosticStatus, "/fail_safe_event",
+                                 self._on_fail_safe_event, 10)
 
-        unsourced = [n for n in TARGET_FRAMES if n not in self.frame_builders]
+        handled = set(self.frame_builders) | {"Fail_Safe_Event"}
+        unsourced = [n for n in TARGET_FRAMES if n not in handled]
         self.get_logger().info(
             "can_uplink_node: no input source yet for " + ", ".join(unsourced)
         )
@@ -153,9 +178,18 @@ class CanUplinkNode(Node):
     def _on_system_metrics(self, msg: Float32):
         self._infer_latency_ms = msg.data
 
-    def _on_detections(self, msg: Int32MultiArray):
-        if msg.data:
-            self._last_class_id = int(msg.data[0])
+    def _on_yolo_mode(self, msg: String):
+        self._yolo_mode = msg.data
+
+    def _on_detections(self, msg: Float32MultiArray):
+        # layout: [class_id, distance_m, 0.0(angle), confidence, mode_level, latency]
+        if len(msg.data) < 5:
+            return
+        self._last_class_id = int(msg.data[0])
+        self._detection_distance_m = float(msg.data[1])
+        self._detection_confidence = float(msg.data[3])
+        level = int(msg.data[4])
+        self._detection_fail_safe = max(1, min(4, level)) if level >= 1 else 1
 
     @staticmethod
     def _kv_to_dict(msg: DiagnosticStatus) -> dict:
@@ -188,14 +222,48 @@ class CanUplinkNode(Node):
     def _on_path_error(self, msg: Float32):
         self._path_error_m = msg.data
 
+    def _on_behavior_state(self, msg: String):
+        self._behavior_state = msg.data
+
+    def _on_fail_safe_event(self, msg: DiagnosticStatus):
+        """0x1FF Fail_Safe_Event — event-driven tx (DBC GenMsgCycleTime 0).
+
+        behavior_fsm_node가 /fail_safe_event에 코드(KeyValue)를 실어 보낸다.
+        코드가 하나라도 없으면(=DBC 외 값) 프레임을 지어내지 않고 건너뛴다.
+        """
+        if self.bus is None:
+            return
+        kv = {v.key: v.value for v in msg.values}
+        try:
+            codes = {name: int(kv[key]) for name, key in (
+                ("Event_Code", "event_code"),
+                ("Reason_Code", "reason_code"),
+                ("Fail_Safe_Level_Event", "level_code"))}
+        except (KeyError, ValueError):
+            if "Fail_Safe_Event" not in self._warned:
+                self.get_logger().warning(
+                    f"Fail_Safe_Event not sent (missing/non-DBC code): {kv}")
+                self._warned.add("Fail_Safe_Event")
+            return
+        sig = self.codec.zeros("Fail_Safe_Event")
+        sig.update(codes)
+        sig["Timestamp_ms"] = int(self.get_clock().now().nanoseconds / 1e6) & 0xFFFFFFFF
+        sig["Event_Counter"] = self._alive["Fail_Safe_Event"]
+        if self._encode_and_send("Fail_Safe_Event", sig):
+            self._alive["Fail_Safe_Event"] = (self._alive["Fail_Safe_Event"] + 1) & 0xFF
+
     # --- frame builders (return None when no live data) --------------------
+
+    # DBC Yolo_Mode: 0=Off, 3=YOLO26s_INT8(heavy), 4=YOLO26n_INT8(light), 5=LiDAR_Only
+    _YOLO_MODE_MAP = {"heavy": 3, "light": 4, "lidar_only": 5}
 
     def _build_vehicle_status(self):
         if self._vehicle_speed_mps is None:
             return None
         sig = self.codec.zeros("Vehicle_Status")
         sig["Vehicle_Speed"] = float(self._vehicle_speed_mps)
-        return sig  # Steering_Angle/Driving_State/Yolo_Mode/Control_Enable: no data (0)
+        sig["Yolo_Mode"] = self._YOLO_MODE_MAP.get(self._yolo_mode, 0)
+        return sig  # Steering_Angle/Driving_State/Control_Enable: no data (0)
 
     def _build_realtime_kpi(self):
         sysd = self._jetson_system
@@ -222,10 +290,15 @@ class CanUplinkNode(Node):
         return sig
 
     def _build_obstacle_detection(self):
-        # /detections gives only [class_id, x_px, y_px]; Obstacle_Distance/Angle/
-        # Confidence have no source and Fail_Safe_Level is range 1..4 (cannot be 0).
-        # We will not fabricate a fail-safe level or a distance -> frame not sent.
-        return None
+        if self._detection_distance_m is None or self._detection_distance_m < 0:
+            return None  # -1.0 = 미감지
+        sig = self.codec.zeros("Obstacle_Detection")
+        sig["Class_Id"] = self._last_class_id or 0
+        sig["Obstacle_Distance"] = self._detection_distance_m
+        sig["Obstacle_Angle"] = 0.0  # YOLO 소스 없음, 하드코딩 0
+        sig["Confidence"] = (self._detection_confidence or 0.0) * 100.0  # 0~1 → 0~100%
+        sig["Fail_Safe_Level"] = self._detection_fail_safe or 1  # 1=heavy,2=light,3=LiDAR_only
+        return sig
 
     def _build_system_resource(self):
         sysd = self._jetson_system
@@ -236,7 +309,24 @@ class CanUplinkNode(Node):
             sig["Ram_Usage"] = _clamp(0, 100, sysd["ram_percent"])
         if "swap_percent" in sysd:
             sig["Swap_Usage"] = _clamp(0, 100, sysd["swap_percent"])
-        return sig  # Session_Rate/Bus_Load/Can_Loss_Rate/Pi5_Status/Camera_Status: no data (0)
+        # Bus_Load / Can_Loss_Rate — 이 노드의 실제 TX 회계에서 산출(마지막 산출 후 누적분).
+        #   Bus_Load = 업링크 TX 비트율 / 버스속도 = '업링크 송신 부하 추정치'(차내 프레임·
+        #   수신 미포함 → 전체 버스 점유율의 하한). 전체 점유율은 socketcan 통계/HW
+        #   카운터가 필요 — 데모 후 과제. TODO(post-demo).
+        now = self.get_clock().now()
+        if self._busload_t0 is not None:
+            dt = (now - self._busload_t0).nanoseconds * 1e-9
+            if dt > 0:
+                bus_load_pct = (self._tx_bits / dt) / self.bitrate * 100.0
+                sig["Bus_Load"] = _clamp(0, 100, bus_load_pct)
+                if self._tx_attempts > 0:
+                    loss_pct = self._tx_failures / self._tx_attempts * 100.0
+                    sig["Can_Loss_Rate"] = max(0.0, min(25.5, loss_pct))  # DBC scale 0.1%
+        self._busload_t0 = now
+        self._tx_bits = 0
+        self._tx_attempts = 0
+        self._tx_failures = 0
+        return sig  # Session_Rate/Pi5_Status/Camera_Status: no data (0)
 
     def _build_hardware_info(self):
         hw = self._jetson_hardware
@@ -285,7 +375,42 @@ class CanUplinkNode(Node):
         sig["Route_Progress"] = float(self._route_progress_m)  # physical m, DBC scale 0.1
         return sig  # Amcl_Error/Mission_Success/Route_State: no source -> 0 placeholder
 
+    def _build_behavior_state(self):
+        """0x10B — /behavior_state(String)를 DBC Behavior_Mode 코드로."""
+        if self._behavior_state is None:
+            return None
+        code = self._behavior_code.get(self._behavior_state)
+        if code is None:  # DBC VAL_에 없는 이름 — 지어내지 않고 미송신
+            if "Behavior_State" not in self._warned:
+                self.get_logger().warning(
+                    f"Behavior_State not sent (unknown state '{self._behavior_state}')")
+                self._warned.add("Behavior_State")
+            return None
+        sig = self.codec.zeros("Behavior_State")
+        sig["Behavior_Mode"] = code
+        return sig
+
     # --- transmit ----------------------------------------------------------
+
+    def _encode_and_send(self, name: str, sig) -> bool:
+        try:
+            frame_id, data = self.codec.encode(name, sig)
+        except Exception as exc:
+            if name not in self._warned:
+                self.get_logger().warning(f"{name} not sent (encode failed): {exc}")
+                self._warned.add(name)
+            return False
+        # TX 회계: bus.send 시도/실패/비트수 (0x103 Bus_Load/Can_Loss_Rate 산출용).
+        self._tx_attempts += 1
+        try:
+            self.bus.send(can.Message(arbitration_id=frame_id, data=data, is_extended_id=False))
+        except Exception as exc:
+            self._tx_failures += 1
+            self.get_logger().warning(f"CAN send {name} failed: {exc}")
+            return False
+        # 표준 11비트 프레임 ≈ 47비트 오버헤드 + 8*len (비트스터핑 제외, 근사치).
+        self._tx_bits += 47 + 8 * len(data)
+        return True
 
     def _try_send(self, name: str) -> bool:
         spec = self.frames[name]
@@ -295,17 +420,7 @@ class CanUplinkNode(Node):
         counter = spec["counter"]
         if counter is not None:
             sig[counter] = self._alive[name]
-        try:
-            frame_id, data = self.codec.encode(name, sig)
-        except Exception as exc:
-            if name not in self._warned:
-                self.get_logger().warning(f"{name} not sent (encode failed): {exc}")
-                self._warned.add(name)
-            return False
-        try:
-            self.bus.send(can.Message(arbitration_id=frame_id, data=data, is_extended_id=False))
-        except Exception as exc:
-            self.get_logger().warning(f"CAN send {name} failed: {exc}")
+        if not self._encode_and_send(name, sig):
             return False
         if counter is not None:
             self._alive[name] = (self._alive[name] + 1) & 0xFF
