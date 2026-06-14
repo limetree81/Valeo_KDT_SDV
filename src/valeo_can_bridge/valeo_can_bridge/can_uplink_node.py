@@ -17,6 +17,7 @@ import rclpy
 from rclpy.node import Node
 from nav_msgs.msg import Odometry
 from geometry_msgs.msg import PoseStamped
+from sensor_msgs.msg import PointCloud2
 from std_msgs.msg import Float32, Float32MultiArray, String
 from diagnostic_msgs.msg import DiagnosticStatus
 
@@ -69,11 +70,16 @@ class CanUplinkNode(Node):
         self.declare_parameter("can_channel", "can1")  # single CANable bus (in/out shared)
         self.declare_parameter("can_bitrate", 500000)
         self.declare_parameter("dbc_path", "")  # empty -> bundled package DBC
+        # 0x100 LiDAR 하트비트: /lidar_obstacles가 이 시간 안에 안 오면 LiDAR 두절로 보고
+        #   하트비트 송신 중단(생존을 지어내지 않음). [확인필요] 실 스캔율 보고 튜닝.
+        self.declare_parameter("lidar_heartbeat_timeout_s", 0.5)
 
         self.interface = self.get_parameter("can_interface").value
         self.channel = self.get_parameter("can_channel").value
         self.bitrate = int(self.get_parameter("can_bitrate").value)
         dbc_path = self.get_parameter("dbc_path").value
+        self._lidar_hb_timeout_s = float(
+            self.get_parameter("lidar_heartbeat_timeout_s").value)
 
         self.codec = CanCodec(dbc_path or None)
         self.bus = None
@@ -95,6 +101,7 @@ class CanUplinkNode(Node):
         self._detection_distance_m = None   # float, meters
         self._detection_confidence = None   # float, 0..100 %
         self._detection_fail_safe = None    # int, 1..4 (mode_level; mapping TBD)
+        self._lidar_last_seen = None        # /lidar_obstacles 마지막 수신(0x100 하트비트 생존)
         self._yolo_mode = None              # str: "heavy"/"light"/"lidar_only"
         self._jetson_system = {}    # ram_percent, swap_percent, cpu_percent, gpu_percent, gpu_temp_c
         self._jetson_network = {}   # wifi_rssi_dbm, network_status
@@ -137,6 +144,7 @@ class CanUplinkNode(Node):
         self.create_subscription(Odometry, "/wheel/odom", self._on_wheel_odom, 10)
         self.create_subscription(Float32, "/system_metrics", self._on_system_metrics, 10)
         self.create_subscription(Float32MultiArray, "/detections", self._on_detections, 10)
+        self.create_subscription(PointCloud2, "/lidar_obstacles", self._on_lidar_obstacles, 10)
         self.create_subscription(String, "/yolo_mode", self._on_yolo_mode, 10)
         self.create_subscription(DiagnosticStatus, "/jetson/system", self._on_jetson_system, 10)
         self.create_subscription(DiagnosticStatus, "/jetson/network", self._on_jetson_network, 10)
@@ -180,6 +188,16 @@ class CanUplinkNode(Node):
 
     def _on_yolo_mode(self, msg: String):
         self._yolo_mode = msg.data
+
+    def _on_lidar_obstacles(self, msg: PointCloud2):
+        # 내용은 보지 않는다 — 도착 자체가 'LiDAR 파이프라인 생존'이다(0x100 하트비트 게이트).
+        # lidar_clusterer는 매 스캔 발행(장애물 없으면 빈 클라우드)하므로 생존 신호로 유효.
+        self._lidar_last_seen = self.get_clock().now()
+
+    def _lidar_alive(self, now) -> bool:
+        if self._lidar_last_seen is None:
+            return False
+        return (now - self._lidar_last_seen).nanoseconds * 1e-9 <= self._lidar_hb_timeout_s
 
     def _on_detections(self, msg: Float32MultiArray):
         # layout: [class_id, distance_m, 0.0(angle), confidence, mode_level, latency]
@@ -290,15 +308,24 @@ class CanUplinkNode(Node):
         return sig
 
     def _build_obstacle_detection(self):
-        if self._detection_distance_m is None or self._detection_distance_m < 0:
-            return None  # -1.0 = 미감지
-        sig = self.codec.zeros("Obstacle_Detection")
-        sig["Class_Id"] = self._last_class_id or 0
-        sig["Obstacle_Distance"] = self._detection_distance_m
-        sig["Obstacle_Angle"] = 0.0  # YOLO 소스 없음, 하드코딩 0
-        sig["Confidence"] = (self._detection_confidence or 0.0) * 100.0  # 0~1 → 0~100%
-        sig["Fail_Safe_Level"] = self._detection_fail_safe or 1  # 1=heavy,2=light,3=LiDAR_only
-        return sig
+        # YOLO 단안 감지가 있으면 그 내용으로 채운다(기존 동작).
+        if self._detection_distance_m is not None and self._detection_distance_m >= 0:
+            sig = self.codec.zeros("Obstacle_Detection")
+            sig["Class_Id"] = self._last_class_id or 0
+            sig["Obstacle_Distance"] = self._detection_distance_m
+            sig["Obstacle_Angle"] = 0.0  # YOLO 소스 없음, 하드코딩 0
+            sig["Confidence"] = (self._detection_confidence or 0.0) * 100.0  # 0~1 → 0~100%
+            sig["Fail_Safe_Level"] = self._detection_fail_safe or 1  # 1=heavy,2=light,3=LiDAR_only
+            return sig
+        # YOLO 감지 없음 — /lidar_obstacles가 살아 있으면 20ms 'clear' 하트비트.
+        #   clear 표식 = Confidence=0 (UI 합의: Confidence==0 → 유효 장애물 없음).
+        #   Class_Id=0은 clear 마커로 쓰지 않는다(0은 유효 클래스일 수 있음).
+        #   LiDAR 두절이면 생존을 지어내지 않고 미송신(None) — Alive_Counter 멈춤으로 UI가 감지.
+        if self._lidar_alive(self.get_clock().now()):
+            sig = self.codec.zeros("Obstacle_Detection")
+            sig["Fail_Safe_Level"] = 1  # DBC 범위 [1|4], 0 불가 — clear=정상(1)
+            return sig  # Class_Id/Obstacle_Distance/Obstacle_Angle/Confidence = 0
+        return None
 
     def _build_system_resource(self):
         sysd = self._jetson_system

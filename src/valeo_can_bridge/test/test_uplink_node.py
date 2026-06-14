@@ -4,10 +4,13 @@ The virtual interface delivers messages between Bus instances on the same channe
 within one process, so we never open a real SocketCAN device.
 """
 
+import time
+
 import can
 import pytest
 import rclpy
 from nav_msgs.msg import Odometry
+from sensor_msgs.msg import PointCloud2
 from std_msgs.msg import Float32, Int32MultiArray
 
 from valeo_can_bridge.can_codec import CanCodec
@@ -70,6 +73,33 @@ def test_obstacle_detection_not_sent_without_safety_fields(node_and_rx):
     # Fail_Safe_Level (1..4) and distance/angle have no source -> frame not sent.
     assert n._try_send("Obstacle_Detection") is False
     assert rx.recv(timeout=0.2) is None
+
+
+def test_obstacle_detection_lidar_heartbeat_when_clear(node_and_rx):
+    n, rx, c = node_and_rx
+    # YOLO 감지 없음. /lidar_obstacles 도착 = LiDAR 생존 -> clear 하트비트 송신.
+    n._on_lidar_obstacles(PointCloud2())
+    assert n._try_send("Obstacle_Detection") is True
+    msg = rx.recv(timeout=1.0)
+    assert msg is not None and msg.arbitration_id == 0x100
+    _, dec = c.decode(0x100, msg.data)
+    assert dec["Confidence"] == 0          # clear 표식
+    assert dec["Obstacle_Distance"] == 0
+    assert dec["Fail_Safe_Level"] == 1     # DBC [1|4], clear=1
+
+
+def test_system_resource_bus_load_and_loss(node_and_rx):
+    n, _rx, _c = node_and_rx
+    n._jetson_system = {"ram_percent": 40.0, "swap_percent": 0.0}
+    # 1st build primes the TX window (t0 set) -> compute block skipped, stays 0.
+    sig1 = n._build_system_resource()
+    assert sig1["Can_Loss_Rate"] == 0
+    # Set window TX accounting, then 2nd build computes from it.
+    n._tx_bits, n._tx_attempts, n._tx_failures = 5000, 100, 5
+    time.sleep(0.05)
+    sig2 = n._build_system_resource()
+    assert 0 <= sig2["Bus_Load"] <= 100
+    assert sig2["Can_Loss_Rate"] == pytest.approx(5.0, abs=0.01)  # 5/100 = 5%
 
 
 def test_alive_counter_increments(node_and_rx):
