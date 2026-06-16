@@ -304,7 +304,9 @@ class CanUplinkNode(Node):
         if self._path_error_m is not None:
             # WIP / stub - SIL only, not hardware-verified. DBC Path_Error is mm
             # (scale 1); hand the codec the physical mm value, no manual packing.
-            sig["Path_Error"] = self._path_error_m * 1000.0
+            # 다른 KPI 신호와 동일하게 clamp: Path_Error가 DBC 범위(±32767mm)를 넘어도
+            # 프레임 전체를 드롭하지 않는다(범위 초과 시 max 포화 = UI에서 이상치로 해석).
+            sig["Path_Error"] = _clamp(-32768, 32767, self._path_error_m * 1000.0)
         return sig
 
     def _build_obstacle_detection(self):

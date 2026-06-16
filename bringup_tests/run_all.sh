@@ -14,7 +14,6 @@ cd "$(dirname "$0")"
 
 source /opt/ros/humble/setup.bash 2>/dev/null
 source "$HOME/ros2_ws/install/setup.bash" 2>/dev/null
-source "$HOME/ros2_ws/install/setup.bash" 2>/dev/null
 
 STAGES=("$@")
 want() {  # 인자 없으면 전부, 있으면 첫 글자(단계)가 일치할 때만

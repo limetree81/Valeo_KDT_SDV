@@ -29,6 +29,7 @@ class Cluster:
     max_x: float
     max_y: float
     count: int         # number of points in the cluster
+    points: np.ndarray  # the cluster's member points, shape (count, 2)
 
     @property
     def width(self):   # bbox extent along x
@@ -91,6 +92,7 @@ def cluster_points(points, eps=0.3, min_samples=5):
             min_x=float(pts[:, 0].min()), min_y=float(pts[:, 1].min()),
             max_x=float(pts[:, 0].max()), max_y=float(pts[:, 1].max()),
             count=int(pts.shape[0]),
+            points=pts,
         ))
 
     clusters.sort(key=lambda c: c.range_m)

@@ -65,6 +65,16 @@ def test_single_cluster_centroid_and_bbox():
     assert c.width >= 0.0 and c.height >= 0.0
 
 
+def test_cluster_exposes_member_points():
+    # member points feed the PointCloud2 output -> must match count and lie
+    # inside the reported bbox
+    pts = _blob(2.0, 1.0, n=10, spread=0.05, seed=11)
+    c = clustering.cluster_points(pts, eps=0.3, min_samples=5)[0]
+    assert c.points.shape == (c.count, 2)
+    assert (c.points[:, 0] >= c.min_x).all() and (c.points[:, 0] <= c.max_x).all()
+    assert (c.points[:, 1] >= c.min_y).all() and (c.points[:, 1] <= c.max_y).all()
+
+
 def test_two_separated_clusters():
     pts = np.vstack((_blob(2.0, 0.0, seed=2), _blob(2.0, 3.0, seed=3)))
     clusters = clustering.cluster_points(pts, eps=0.3, min_samples=5)

@@ -13,6 +13,7 @@ only when an ego pose actually arrives. The geometry lives in path_geometry.py
 and is unit-tested without ROS.
 """
 
+import json
 import os
 
 import rclpy
@@ -24,6 +25,7 @@ from nav_msgs.msg import Path
 from std_msgs.msg import Float32
 
 from hd_planning import path_geometry as geom
+from hd_planning import route_graph as rg
 from hd_planning.hd_map_io import load_hd_map
 
 # Default HD map location. The file lives outside the workspace (~/maps), so this
@@ -45,11 +47,11 @@ class HdPathNode(Node):
         self.declare_parameter("map_path", DEFAULT_MAP_PATH)
         # Constant offset that moves the MAP into the POSE frame, in ENU metres.
         # The HD file's enu_origin_wgs84 is a storage anchor only; the runtime
-        # localization datum (first GPS fix, docs/01_conventions.md) is chosen
-        # independently. Once the datum is fixed, set this to
-        # (enu_origin_wgs84 - datum) expressed in ENU metres; 0 means both share
-        # the same origin. Default [0, 0] = identity (no doc value to assume).
-        self.declare_parameter("map_offset_xy", [0.0, 0.0])
+        # frame origin is the FIXED system datum (QGIS point in the demo area,
+        # docs/decisions/2026-06-10_datum-fixed.md), so this offset is
+        # -(datum in HD/json ENU coords). 정본은 ~/ros2_ws/config/common.yaml
+        # map_offset_xy — 동기 유지(datum이 바뀌면 오프라인 재계산).
+        self.declare_parameter("map_offset_xy", [-658.3400, -195.8560])
         # Ordered centerline ids to concatenate into the route. Empty -> fallback
         # chaining (best-effort, no topology in the HD file). Default empty.
         # WIP / stub - SIL only, not hardware-verified.
@@ -80,6 +82,20 @@ class HdPathNode(Node):
         # Publish rate (Hz). 10 Hz matches the 100 ms 0x10D Ego_Pose / 0x104
         # Route_Status cadence (docs/02_can-interface.md).
         self.declare_parameter("publish_rate_hz", 10.0)
+        # 임의 목적지 라우팅(opt-in). True면 route_link_ids 정적 경로 대신, 목적지가
+        # 올 때 ego->goal을 링크 그래프 탐색으로 경로 생성(route_graph). 데모 기본은
+        # False(기존 정적 회랑 유지). route_link_ids가 지정되면 그쪽이 우선.
+        self.declare_parameter("dynamic_routing", False)
+        # 라우팅 그래프로 쓸 링크 레이어(연결성 있는 망 하나로 통일). HD 파일의
+        # 2018 a3_link는 조각나 라우팅 불가 — 2023 a2_link가 연결망(분석 2026-06-16).
+        self.declare_parameter("routable_layers", ["SEC01_2023_a2_link"])
+        # 링크 끝점을 한 교차점으로 묶는 격자 임계(m). 토폴로지 사이드카가 없을 때만
+        # 쓰는 지오메트리 폴백용(무방향).
+        self.declare_parameter("route_eps_m", 1.0)
+        # 방향성 라우팅용 토폴로지 사이드카(NGII a2_link DBF에서 오프라인 추출,
+        # id -> [fromnodeid, tonodeid]). 있으면 유향(역주행 차단), 없으면 무방향 폴백.
+        # 빈 문자열이면 map_path와 같은 폴더의 route_topology_2023.json을 찾는다.
+        self.declare_parameter("route_topology_path", "")
 
         self.map_path = self.get_parameter("map_path").value
         off = list(self.get_parameter("map_offset_xy").value)
@@ -90,6 +106,10 @@ class HdPathNode(Node):
         self.ego_pose_topic = self.get_parameter("ego_pose_topic").value
         self.frame_id = self.get_parameter("frame_id").value
         self.publish_rate_hz = float(self.get_parameter("publish_rate_hz").value)
+        self.dynamic_routing = bool(self.get_parameter("dynamic_routing").value)
+        self.routable_layers = set(self.get_parameter("routable_layers").value)
+        self.route_eps_m = float(self.get_parameter("route_eps_m").value)
+        self.route_topology_path = self.get_parameter("route_topology_path").value
 
         # --- load HD map and apply the map->pose offset once ---
         hd = load_hd_map(self.map_path)
@@ -97,6 +117,19 @@ class HdPathNode(Node):
         self.centerlines = {
             cid: geom.apply_offset(pts, dx, dy) for cid, pts in hd["centerlines"].items()
         }
+        # Links eligible for graph routing: one consistent, connected layer set.
+        layers = hd.get("layers", {})
+        self.routable_links = {
+            cid: pts for cid, pts in self.centerlines.items()
+            if layers.get(cid) in self.routable_layers
+        }
+        # Directed topology (id -> (fromnode, tonode)) + lane-change adjacency for
+        # one-way-correct routing. None -> route_graph falls back to the
+        # geometry-only undirected graph. Populated by _load_route_topology().
+        self.route_topology = None
+        self.route_lane_adjacency = None
+        if self.dynamic_routing:
+            self._load_route_topology()
         # Log the file's stored frame/origin for verification (datum cross-check).
         self.get_logger().info(
             "HD map loaded: %d centerlines, frame=%r, enu_origin_wgs84=%r"
@@ -106,6 +139,12 @@ class HdPathNode(Node):
             "map_offset_xy=%r applied (map -> pose frame). 0,0 means shared origin."
             % (self.map_offset_xy,)
         )
+        if self.dynamic_routing:
+            mode = "DIRECTED" if self.route_topology else "UNDIRECTED (geometry fallback)"
+            self.get_logger().info(
+                "dynamic_routing ON: %d routable links from layers=%r, graph=%s"
+                % (len(self.routable_links), sorted(self.routable_layers), mode)
+            )
 
         # --- runtime state ---
         self.ego_xy = None
@@ -138,6 +177,66 @@ class HdPathNode(Node):
             % (len(self.route_link_ids), len(self.route), geom.polyline_length(self.route))
         )
 
+    def _load_route_topology(self):
+        """Populate self.route_topology / self.route_lane_adjacency from the sidecar.
+
+        Leaves them None (and logs) when the file is missing or unreadable, so
+        routing degrades to the geometry-only undirected graph rather than failing.
+        """
+        path = self.route_topology_path
+        if not path:
+            path = os.path.join(os.path.dirname(self.map_path), "route_topology_2023.json")
+        path = os.path.expanduser(path)
+        if not os.path.exists(path):
+            self.get_logger().warn(
+                "route topology not found (%s) -> undirected geometry fallback" % path
+            )
+            return
+        try:
+            with open(path) as f:
+                data = json.load(f)
+            topo = {lid: tuple(ft) for lid, ft in data.get("topology", {}).items()}
+            lanes = {lid: list(ns) for lid, ns in data.get("lane_links", {}).items()}
+        except (OSError, ValueError) as exc:
+            self.get_logger().warn("route topology unreadable (%s): %s" % (path, exc))
+            return
+        if not topo:
+            return
+        self.route_topology = topo
+        self.route_lane_adjacency = lanes or None
+        self.get_logger().info(
+            "route topology loaded: %d directed links, %d with lane-change edges"
+            % (len(topo), len(lanes))
+        )
+
+    def _build_route_dynamic(self):
+        """임의 목적지: ego->goal을 링크 그래프 탐색으로 경로 생성(route_graph)."""
+        if self.ego_xy is None or self.goal_xy is None:
+            return
+        if not self.routable_links:
+            self.get_logger().warn(
+                "dynamic_routing on but no routable links (routable_layers=%r)"
+                % (sorted(self.routable_layers),)
+            )
+            self.route = None
+            return
+        try:
+            ids = rg.route_link_ids(
+                self.routable_links, self.ego_xy, self.goal_xy,
+                self.route_eps_m, topology=self.route_topology,
+                lane_adjacency=self.route_lane_adjacency,
+            )
+            raw = geom.chain_by_ids(self.routable_links, ids)
+        except (ValueError, KeyError) as exc:
+            self.get_logger().warn("dynamic route failed: %s" % exc)
+            self.route = None
+            return
+        self.route = geom.resample_polyline(raw, self.resample_spacing)
+        self.get_logger().info(
+            "dynamic route: %d links, %d vertices, length %.1f m"
+            % (len(ids), len(self.route), geom.polyline_length(self.route))
+        )
+
     def _build_route_fallback(self):
         if self.ego_xy is None or self.goal_xy is None:
             return
@@ -161,14 +260,17 @@ class HdPathNode(Node):
     def _on_goal(self, msg):
         self.goal_xy = (msg.pose.position.x, msg.pose.position.y)
         if not self.route_link_ids:
-            self.route = None  # rebuild fallback against the new goal
+            self.route = None  # rebuild (dynamic routing / fallback) against the new goal
 
     # ----- main loop -----
     def _tick(self):
         if self.ego_xy is None:
             return  # no ego pose publisher yet -> stay idle
         if self.route is None and not self.route_link_ids:
-            self._build_route_fallback()
+            if self.dynamic_routing:
+                self._build_route_dynamic()
+            else:
+                self._build_route_fallback()
         if self.route is None or len(self.route) < 2:
             return
 
@@ -179,10 +281,13 @@ class HdPathNode(Node):
         prog.data = float(s_ego)
         self.progress_pub.publish(prog)
 
-        if self.goal_xy is not None:
-            s_goal = geom.project_point(self.route, self.goal_xy[0], self.goal_xy[1])["arclen"]
-        else:
-            s_goal = geom.polyline_length(self.route)  # to the route end
+        # 목적지 미설정이면 주행 경로를 발행하지 않는다(정지 대기).
+        #   목적지(/goal_pose)가 출발 트리거다 — 런치만으로 자동 주행하지 않게 게이팅.
+        #   route_progress는 모니터링용이라 위에서 계속 발행한다.
+        if self.goal_xy is None:
+            return
+
+        s_goal = geom.project_point(self.route, self.goal_xy[0], self.goal_xy[1])["arclen"]
 
         sliced = geom.slice_polyline(self.route, s_ego, s_goal)
         self.path_pub.publish(self._to_path(sliced))

@@ -1,25 +1,31 @@
 #!/usr/bin/env python3
 # valeo_system — NEW integration node (does not modify any existing package).
-"""lane_fusion_node: Pi5 좌/우 차선 편차 UDP 수신 -> /lane/center_deviation.
+"""lane_fusion_node: Pi5 좌/우 차선 거리 UDP 수신 -> /lane/center_deviation.
 
-docs/03_architecture.md 네트워크 토폴로지: Pi5가 좌/우 카메라 BEV 차선 편차+신뢰도
-를 raw UDP(포트 9001/9002, 8바이트/패킷)로 Jetson에 보내고, Jetson의 lane_fusion
-노드가 합쳐 ROS2 토픽 /lane/center_deviation(Float32, signed metres)로 발행한다.
-navigation-pivot: 횡방향 기준을 황색 중앙선에 두고 "중앙선에서 일정 오프셋 우측 유지".
+docs/03_architecture.md 네트워크 토폴로지: Pi5가 좌/우 카메라 BEV 차선 측정값을
+raw UDP(포트 9001/9002)로 Jetson에 보내고, Jetson의 lane_fusion 노드가 좌/우를
+하나의 부호편차로 합쳐 ROS2 토픽 /lane/center_deviation(Float32, signed metres)로
+발행한다. navigation-pivot: 횡방향 기준을 차선 중앙에 두고 "중앙선에서 일정 오프셋
+우측 유지".
 
-[확인필요] Pi5 측 패킷 바이트 레이아웃은 미확인이다. 기본 가정은 little-endian
-float32 deviation + float32 confidence("<ff", 8바이트). px->m 환산(lane_px_to_m)도
-Pi5 BEV 캘리브레이션에 의존하며 기본 0.0(미보정)이면 출력은 0 — 즉 보정이 확정되기
-전까지 제어를 흔들지 않는다(안전 기본값). 실제 포맷/환산은 Pi5 담당과 확정할 것.
+와이어 포맷(정본)은 packet.py가 강제한다: little-endian 12바이트 `<IIhBB`
+    seq uint32 / t_ms uint32 / lane_x_mm int16 / confidence uint8 / camera_id uint8
+lane_x_mm = 차-측면→차선 거리(mm, 중앙 정렬 시 centered_distance_mm≈1190). 좌/우
+거리를 부호편차로 변환하는 융합(신선도/홀드/슬루레이트 클램프)은 lane_fusion.LaneFusion
+이 담당한다(udp_receiver.py가 같은 경로의 참조 수신기). 부호: delta>0 = 우드리프트.
 """
 
 import socket
 import struct
 import threading
+import time
 
 import rclpy
 from rclpy.node import Node
 from std_msgs.msg import Float32
+
+from valeo_system import packet
+from valeo_system.lane_fusion import LaneFusion
 
 
 class LaneFusionNode(Node):
@@ -27,73 +33,75 @@ class LaneFusionNode(Node):
         super().__init__("lane_fusion_node")
         self.declare_parameter("udp_port_left", 9001)
         self.declare_parameter("udp_port_right", 9002)
-        self.declare_parameter("packet_format", "<ff")   # deviation, confidence
-        self.declare_parameter("px_to_m", 0.0)           # [확인필요] 미보정=0 -> 출력0
+        # LaneFusion 파라미터 (정본 기본값 = config/common.yaml lane_* 와 동일).
+        self.declare_parameter("centered_distance_mm", 1190.0)
+        self.declare_parameter("min_conf", 60)
+        self.declare_parameter("stale_after_ms", 120.0)
+        self.declare_parameter("hold_timeout_ms", 300.0)
+        self.declare_parameter("max_lateral_speed_mmps", 1500.0)
         self.declare_parameter("center_offset_m", 0.0)   # 중앙선 우측 오프셋
         self.declare_parameter("publish_rate_hz", 20.0)  # docs: Pi5 20Hz
 
-        self.fmt = self.get_parameter("packet_format").value
-        self.px_to_m = float(self.get_parameter("px_to_m").value)
-        self.center_offset_m = float(self.get_parameter("center_offset_m").value)
         port_l = int(self.get_parameter("udp_port_left").value)
         port_r = int(self.get_parameter("udp_port_right").value)
+        self.center_offset_m = float(self.get_parameter("center_offset_m").value)
+
+        self._fusion = LaneFusion(
+            centered_distance_mm=float(self.get_parameter("centered_distance_mm").value),
+            min_conf=int(self.get_parameter("min_conf").value),
+            stale_after_ms=float(self.get_parameter("stale_after_ms").value),
+            hold_timeout_ms=float(self.get_parameter("hold_timeout_ms").value),
+            max_lateral_speed_mmps=float(self.get_parameter("max_lateral_speed_mmps").value),
+        )
+        self._lock = threading.Lock()   # LaneFusion은 비재진입 -> update/estimate 직렬화
 
         self.pub = self.create_publisher(Float32, "/lane/center_deviation", 10)
 
-        # latest (deviation_px, confidence) per side; None until a packet arrives.
-        self._left = None
-        self._right = None
-        self._lock = threading.Lock()
-
         self._socks = []
-        for port, side in ((port_l, "left"), (port_r, "right")):
-            t = threading.Thread(target=self._rx_loop, args=(port, side), daemon=True)
+        for port in (port_l, port_r):
+            t = threading.Thread(target=self._rx_loop, args=(port,), daemon=True)
             t.start()
 
         rate = float(self.get_parameter("publish_rate_hz").value)
         self.create_timer(1.0 / rate if rate > 0 else 0.05, self._tick)
         self.get_logger().info(
-            "lane_fusion up: UDP %d(L)/%d(R), fmt='%s', px_to_m=%.4f "
-            "(0=미보정), offset=%.3f m" % (port_l, port_r, self.fmt,
-                                          self.px_to_m, self.center_offset_m))
+            "lane_fusion up: UDP %d(L)/%d(R), fmt='%s'(%dB), centered=%.0fmm, "
+            "min_conf=%d, offset=%.3f m" % (
+                port_l, port_r, packet.PACKET_FMT, packet.PACKET_SIZE,
+                self._fusion.centered, self._fusion.min_conf, self.center_offset_m))
 
-    def _rx_loop(self, port, side):
+    def _now_ms(self):
+        # 융합 시간창은 CONSUMER(수신측) 시계 = 패킷 도착 시각으로 비교한다
+        # (Pi의 t_ms는 프로세스별이라 카메라 간 비교 불가). lane_fusion.py 참조.
+        return time.monotonic() * 1000.0
+
+    def _rx_loop(self, port):
         sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         sock.bind(("0.0.0.0", port))
         self._socks.append(sock)
-        size = struct.calcsize(self.fmt)
         while rclpy.ok():
             try:
                 data, _ = sock.recvfrom(64)
             except OSError:
                 break
-            if len(data) < size:
-                continue
-            dev, conf = struct.unpack(self.fmt, data[:size])
+            try:
+                p = packet.unpack(data)
+            except (ValueError, struct.error):
+                continue  # 크기/포맷 불일치 패킷은 버린다
+            # lane_x_mm = 차-측면→차선 거리(mm). 좌=0/우=1만 융합(후방=2 무시).
             with self._lock:
-                if side == "left":
-                    self._left = (dev, conf)
-                else:
-                    self._right = (dev, conf)
+                self._fusion.update(p["camera_id"], p["lane_x_mm"],
+                                    p["confidence"], self._now_ms())
 
     def _tick(self):
+        now_ms = self._now_ms()
         with self._lock:
-            left, right = self._left, self._right
-        if left is None and right is None:
-            return  # no lane data yet -> publish nothing (controller stays inert)
+            est = self._fusion.estimate(now_ms)
+        if est.delta_mm is None:
+            return  # 신선/홀드 모두 없음 -> 발행 안 함(제어는 타임아웃 후 자체 유지)
 
-        # confidence-weighted fusion of the two sides' deviations (in px)
-        num = den = 0.0
-        for pair in (left, right):
-            if pair is not None:
-                dev_px, conf = pair
-                num += dev_px * conf
-                den += conf
-        if den <= 0.0:
-            return
-        dev_px = num / den
-        center_dev_m = dev_px * self.px_to_m - self.center_offset_m
+        center_dev_m = est.delta_mm / 1000.0 - self.center_offset_m
         msg = Float32()
         msg.data = float(center_dev_m)
         self.pub.publish(msg)

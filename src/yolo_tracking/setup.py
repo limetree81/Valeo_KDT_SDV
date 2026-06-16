@@ -23,8 +23,11 @@ setup(
         ],
     },
     entry_points={
-        'console_scripts': ['yolo26_detector = yolo_tracking.yolo26_detector:main',
-'yolo26_detector_test = yolo_tracking.yolo26_detector_test:main',
+        'console_scripts': [
+            'camera_node = yolo_tracking.camera_node:main',
+	    'yolo_bench_test = yolo_tracking.yolo_bench_test:main',
+            'yolo26_detector = yolo_tracking.yolo26_detector:main',
+            'yolo26_detector_test = yolo_tracking.yolo26_detector_test:main',
         ],
     },
 )

@@ -1,0 +1,159 @@
+#!/usr/bin/env python3
+
+import math
+
+import rclpy
+from rclpy.node import Node
+
+from sensor_msgs.msg import NavSatFix, NavSatStatus
+from nav_msgs.msg import Odometry
+
+
+class GpsEnuBridge(Node):
+    def __init__(self):
+        super().__init__('gps_enu_bridge')
+
+        self.declare_parameter('fix_topic', '/fix')
+        self.declare_parameter('odom_topic', '/odometry/gps')
+        self.declare_parameter('frame_id', 'map')
+        self.declare_parameter('child_frame_id', 'base_link')
+        self.declare_parameter('earth_radius_m', 6378137.0)
+
+        self.fix_topic = self.get_parameter('fix_topic').value
+        self.odom_topic = self.get_parameter('odom_topic').value
+        self.frame_id = self.get_parameter('frame_id').value
+        self.child_frame_id = self.get_parameter('child_frame_id').value
+        self.earth_radius_m = float(self.get_parameter('earth_radius_m').value)
+
+        self.datum_set = False
+        self.lat0_rad = 0.0
+        self.lon0_rad = 0.0
+        self.alt0_m = 0.0
+
+        self.last_east_m = 0.0
+        self.last_north_m = 0.0
+        self.rx_count = 0
+        self.valid_count = 0
+
+        self.fix_sub = self.create_subscription(
+            NavSatFix,
+            self.fix_topic,
+            self.fix_callback,
+            10
+        )
+
+        self.odom_pub = self.create_publisher(
+            Odometry,
+            self.odom_topic,
+            10
+        )
+
+        self.debug_timer = self.create_timer(1.0, self.print_debug)
+
+        self.get_logger().info(
+            f'GPS ENU bridge started. input={self.fix_topic}, output={self.odom_topic}'
+        )
+        self.get_logger().info('First valid GPS fix will be used as datum.')
+
+    def fix_callback(self, msg):
+        self.rx_count += 1
+
+        if msg.status.status < NavSatStatus.STATUS_FIX:
+            return
+
+        if abs(msg.latitude) < 1e-9 and abs(msg.longitude) < 1e-9:
+            return
+
+        lat_rad = math.radians(msg.latitude)
+        lon_rad = math.radians(msg.longitude)
+
+        if not self.datum_set:
+            self.lat0_rad = lat_rad
+            self.lon0_rad = lon_rad
+            self.alt0_m = msg.altitude
+            self.datum_set = True
+
+            self.get_logger().warn(
+                f'DATUM SET | lat={msg.latitude:.7f}, lon={msg.longitude:.7f}, alt={msg.altitude:.2f}m'
+            )
+
+        d_lat = lat_rad - self.lat0_rad
+        d_lon = lon_rad - self.lon0_rad
+
+        east_m = d_lon * math.cos(self.lat0_rad) * self.earth_radius_m
+        north_m = d_lat * self.earth_radius_m
+        up_m = msg.altitude - self.alt0_m
+
+        self.last_east_m = east_m
+        self.last_north_m = north_m
+        self.valid_count += 1
+
+        odom = Odometry()
+        odom.header.stamp = msg.header.stamp
+        odom.header.frame_id = self.frame_id
+        odom.child_frame_id = self.child_frame_id
+
+        odom.pose.pose.position.x = east_m
+        odom.pose.pose.position.y = north_m
+        odom.pose.pose.position.z = up_m
+
+        odom.pose.pose.orientation.x = 0.0
+        odom.pose.pose.orientation.y = 0.0
+        odom.pose.pose.orientation.z = 0.0
+        odom.pose.pose.orientation.w = 1.0
+
+        gps_var_x = 25.0
+        gps_var_y = 25.0
+        gps_var_z = 100.0
+
+        if msg.position_covariance_type != NavSatFix.COVARIANCE_TYPE_UNKNOWN:
+            gps_var_x = max(float(msg.position_covariance[0]), 1.0)
+            gps_var_y = max(float(msg.position_covariance[4]), 1.0)
+            gps_var_z = max(float(msg.position_covariance[8]), 4.0)
+
+        odom.pose.covariance[0] = gps_var_x
+        odom.pose.covariance[7] = gps_var_y
+        odom.pose.covariance[14] = gps_var_z
+
+        odom.pose.covariance[21] = 999999.0
+        odom.pose.covariance[28] = 999999.0
+        odom.pose.covariance[35] = 999999.0
+
+        odom.twist.covariance[0] = 999999.0
+        odom.twist.covariance[7] = 999999.0
+        odom.twist.covariance[14] = 999999.0
+        odom.twist.covariance[21] = 999999.0
+        odom.twist.covariance[28] = 999999.0
+        odom.twist.covariance[35] = 999999.0
+
+        self.odom_pub.publish(odom)
+
+    def print_debug(self):
+        if not self.datum_set:
+            self.get_logger().info(
+                f'RX_FIX={self.rx_count} VALID={self.valid_count} | waiting for valid GPS fix'
+            )
+            return
+
+        self.get_logger().info(
+            f'RX_FIX={self.rx_count} VALID={self.valid_count} | '
+            f'E={self.last_east_m:.2f}m N={self.last_north_m:.2f}m'
+        )
+
+
+def main(args=None):
+    rclpy.init(args=args)
+
+    node = GpsEnuBridge()
+
+    try:
+        rclpy.spin(node)
+    except KeyboardInterrupt:
+        pass
+
+    node.destroy_node()
+    rclpy.shutdown()
+
+
+if __name__ == '__main__':
+    main()

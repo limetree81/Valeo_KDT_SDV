@@ -32,7 +32,8 @@ node.destroy_node(); rclpy.shutdown()
 
 if not ok:
     T.failed("WIRING_GAP", "%s→%s TF를 조회할 수 없음 — SLAM/EKF/static TF 사슬 미완성" % (fmap, fbase),
-             "이중 EKF(3-1)와 static_transform_publisher 기동 필요")
+             "1) 3-1 위치추정 테스트가 PASS인지 확인\n"
+             "2) map→odom, odom→base_link, base_link→laser TF 중 끊긴 구간을 ros2 run tf2_tools view_frames 로 확인")
 T.info("%s→%s TF 사슬 존재" % (fmap, fbase))
 if s.get("datum_lat") is None:
     T.inconclusive(

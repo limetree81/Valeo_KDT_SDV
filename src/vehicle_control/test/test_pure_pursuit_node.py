@@ -90,9 +90,105 @@ def test_stop_at_goal(node):
 
 def test_steering_clamped_in_command(node):
     # ego far to the side with a hard heading -> steering would saturate;
-    # command must respect max_steer_deg (default 30).
+    # command must respect max_steer_deg ([실측] 11, common.yaml 동기).
     node._on_path(_straight_path())
     node._on_ego(_ego(0.0, 5.0, yaw=-math.pi / 2))  # way off, pointing -y
     node._tick()
     _, steer_deg, _, _ = node._sent[0]
-    assert abs(steer_deg) <= 30.0 + 1e-6
+    assert abs(steer_deg) <= math.degrees(node.max_steer_rad) + 1e-6
+
+
+def test_goal_approach_decelerates(node):
+    # remaining 1 m < slow_radius 2 m -> v = v_target * 1/2 (>= min_speed 0.2)
+    node._on_path(_straight_path())
+    node._on_ego(_ego(9.0, 0.0))
+    node._tick()
+    speed_mmps, _, state, _ = node._sent[0]
+    assert state == 2.0  # still Autonomous (not yet at goal)
+    assert speed_mmps == pytest.approx(0.833 * 0.5 * 1000.0, rel=0.05)
+    assert speed_mmps >= 200.0  # min_speed floor
+
+
+def test_cte_pid_trim_opposes_left_offset(node):
+    # cte left(+, small so the 11 deg clamp stays inactive on both ticks);
+    # kp on -> steering more negative (right) than kp off.
+    node._on_path(_straight_path())
+    node._on_ego(_ego(2.0, 0.02))
+    node._tick()
+    base_steer = node._sent[-1][1]
+    node.cte_kp = 0.2
+    node._tick()
+    trimmed_steer = node._sent[-1][1]
+    assert trimmed_steer < base_steer
+
+
+# --- avoidance maneuver executor ---------------------------------------------
+
+def _status_capture(node):
+    node._statuses = []
+    node.status_pub.publish = lambda m: node._statuses.append(m.data)
+
+
+def test_maneuver_starts_on_nudge_and_offsets_path(node):
+    from std_msgs.msg import Float32, String
+    _status_capture(node)
+    node._on_path(_straight_path())
+    base = node._base_path
+    node._on_ego(_ego(2.0, 0.0))
+    node._on_obstacle_distance(Float32(data=2.0))   # 장애물 +2.0m (s_obs=4.0)
+    node._on_behavior(String(data="NUDGE"))
+    node._tick()
+    assert node._mnv is not None
+    assert node._statuses[-1] == "PASS"
+    assert node.path is not base
+    # hold 구간(장애물 위치 s=4.0)에서 좌측 nudge 오프셋이 입혀졌는가
+    import vehicle_control.pure_pursuit as pp
+    hold_y = max(p[1] for p in node.path)
+    assert hold_y == pytest.approx(node.maneuver_nudge_offset_m, abs=1e-6)
+
+
+def test_maneuver_completes_and_reverts(node):
+    from std_msgs.msg import Float32, String
+    _status_capture(node)
+    node._on_path(_straight_path())
+    base = node._base_path
+    node._on_ego(_ego(2.0, 0.0))
+    node._on_obstacle_distance(Float32(data=2.0))
+    node._on_behavior(String(data="NUDGE"))
+    node._tick()                                    # 기동 시작 (PASS)
+    end_s = node._mnv["end"]
+    node._on_ego(_ego(end_s + 0.5, 0.0))            # 복귀 램프 끝 너머로 점프
+    node._tick()
+    assert node._statuses[-1] == "DONE"
+    node._on_behavior(String(data="LANE_FOLLOW"))   # FSM 완료 전이
+    node._tick()
+    assert node._mnv is None and node.path is base
+    assert node._statuses[-1] == "IDLE"
+
+
+def test_maneuver_aborts_on_obstacle_stop(node):
+    from std_msgs.msg import Float32, String
+    _status_capture(node)
+    node._on_path(_straight_path())
+    base = node._base_path
+    node._on_ego(_ego(2.0, 0.0))
+    node._on_obstacle_distance(Float32(data=2.0))
+    node._on_behavior(String(data="OVERTAKE"))
+    node._tick()
+    assert node._mnv is not None
+    node._on_behavior(String(data="OBSTACLE_STOP"))  # 버블 정지 -> FSM 중단
+    node._tick()
+    assert node._mnv is None and node.path is base
+
+
+def test_same_path_republish_keeps_maneuver(node):
+    from std_msgs.msg import Float32, String
+    _status_capture(node)
+    node._on_path(_straight_path())
+    node._on_ego(_ego(2.0, 0.0))
+    node._on_obstacle_distance(Float32(data=2.0))
+    node._on_behavior(String(data="NUDGE"))
+    node._tick()
+    active = node.path
+    node._on_path(_straight_path())                 # hd_path 동일 경로 재발행
+    assert node.path is active and node._mnv is not None

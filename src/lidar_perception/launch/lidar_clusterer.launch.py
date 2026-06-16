@@ -22,7 +22,8 @@ def generate_launch_description():
                 "eps": 0.3,
                 "min_samples": 5,
                 "scan_topic": "/scan",
-                "obstacles_topic": "/lidar_obstacles",
+                "obstacles_topic": "/lidar_obstacles",          # PointCloud2 (costmap)
+                "markers_topic": "/lidar_obstacle_markers",      # MarkerArray (RViz)
             }],
         ),
     ])

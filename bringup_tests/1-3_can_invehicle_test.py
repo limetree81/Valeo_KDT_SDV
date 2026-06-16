@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # [1-3] 차내 CAN 검증 — can1 버스 + 엔코더/IMU 피드백.
 #   모든 CAN은 단일 버스 can1을 쓴다(can0 미사용).
-#   합격: can1 UP, can_bridge_node가 /wheel/odom·/imu/data를 갱신 발행.
+#   합격: can1 UP, 필요 시 can_odom_bridge 자동 실행, /wheel/odom·/imu/data 갱신 발행.
 import os
 import sys
 
@@ -31,14 +31,39 @@ if not T.can_iface_up(CAN_IF):
 T.info("%s UP" % CAN_IF)
 
 with T.RosTester("t_1_3_can") as r:
-    if not r.has_topic("/wheel/odom"):
-        T.failed("ROS_NO_TOPIC", "/wheel/odom 없음 — can_bridge_node 미기동",
-                 "ros2 run valeo_can_bridge can_bridge_node")
-    odom = r.collect("/wheel/odom", Odometry, seconds=3.0)
-    imu = r.collect("/imu/data", Imu, seconds=0.1)  # 위 collect 동안 이미 누적되지 않으므로 짧게 추가
-    if not odom:
-        T.failed("ROS_NO_MSG", "/wheel/odom 갱신 없음 — STM32 0x020 피드백 미수신(배선/펌웨어)")
+    r.ensure_topic(
+        "/wheel/odom",
+        ["ros2", "run", "valeo_odom_bridge", "can_odom_bridge", "--ros-args", "-p", "can_channel:=%s" % CAN_IF],
+        timeout_s=20.0,
+        label="valeo_odom_bridge can_odom_bridge",
+        hint="1) can1 UP 상태 확인\n2) STM32가 0x020/0x021을 송신 중인지 candump로 확인\n3) CAN 배선/종단저항 확인",
+    )
+    if not r.has_topic("/imu/data", timeout_s=10.0):
+        T.failed(
+            "ROS_NO_TOPIC",
+            "/imu/data 없음 — can_odom_bridge IMU(0x021) 경로 확인",
+            "candump %s 로 0x021 프레임이 들어오는지 확인" % CAN_IF,
+        )
+
+    odom_timed = r.wait_for_messages(
+        "/wheel/odom",
+        Odometry,
+        min_count=3,
+        timeout_s=20.0,
+        label="/wheel/odom",
+        hint="STM32 0x020 피드백, can_channel, DBC/bridge 로그 확인",
+    )
+    odom = [m for _, m in odom_timed]
     T.info("/wheel/odom %d회 수신" % len(odom))
-    if not r.has_topic("/imu/data"):
-        T.failed("ROS_NO_TOPIC", "/imu/data 없음 — IMU(0x021) 피드백 경로 확인")
-    T.passed("%s UP, /wheel/odom·/imu/data 수신 (바퀴 굴려 거리 증가도 육안 확인 권장)" % CAN_IF)
+
+    imu_timed = r.wait_for_messages(
+        "/imu/data",
+        Imu,
+        min_count=3,
+        timeout_s=20.0,
+        label="/imu/data",
+        hint="STM32 0x021 IMU 피드백, can_channel, DBC/bridge 로그 확인",
+    )
+    imu = [m for _, m in imu_timed]
+    T.info("/imu/data %d회 수신" % len(imu))
+    T.passed("%s UP, can_odom_bridge /wheel/odom·/imu/data 수신 (바퀴 굴려 거리 증가도 육안 확인 권장)" % CAN_IF)

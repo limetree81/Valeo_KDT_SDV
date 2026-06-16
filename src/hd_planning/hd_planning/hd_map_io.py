@@ -26,6 +26,7 @@ def load_hd_map(path):
         data = json.load(f)
 
     centerlines = {}
+    layers = {}
     nodes = {}
     for feat in data.get("features", []):
         category = feat.get("category")
@@ -34,6 +35,7 @@ def load_hd_map(path):
             pts = [(float(c["x"]), float(c["y"])) for c in coords]
             if len(pts) >= 2:
                 centerlines[feat["id"]] = pts
+                layers[feat["id"]] = feat.get("layer")
         elif category == "node" and feat.get("type") == "point":
             c = feat.get("coords") or {}
             if "x" in c and "y" in c:
@@ -45,5 +47,8 @@ def load_hd_map(path):
         "enu_origin_epsg5179": data.get("enu_origin_epsg5179"),
         "note": data.get("note"),
         "centerlines": centerlines,
+        # Source layer per centerline id (e.g. "SEC01_2023_a2_link"). Lets callers
+        # restrict graph routing to one consistent, connected link layer.
+        "layers": layers,
         "nodes": nodes,
     }

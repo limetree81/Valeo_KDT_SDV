@@ -110,7 +110,7 @@ ros2 launch valeo_system system.launch.py
 cd ~/ros2_ws
 PYTHONPATH="$PWD/src/valeo_system:$PYTHONPATH" python3 -m pytest src/valeo_system/test/ -q   # 6 passed
 
-# SIL 통합 스모크 (자동): 16초 기동 후 죽은 프로세스 0·route 생성·KPI CSV 적재 확인
+# SIL 통합 스모크 (자동): 16초 실행 뒤 죽은 프로세스 0·route 생성·KPI CSV 적재 확인
 timeout 16 ros2 launch valeo_system system_sil.launch.py
 ls -t ~/valeo_kpi_logs/*.csv | head -1     # route_progress 단조 증가, path_error≈0 확인
 ```

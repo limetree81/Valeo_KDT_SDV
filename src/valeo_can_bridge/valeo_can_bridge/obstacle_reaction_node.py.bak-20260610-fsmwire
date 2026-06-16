@@ -1,0 +1,110 @@
+import time
+
+import rclpy
+from rclpy.node import Node
+from std_msgs.msg import Float32MultiArray, Float32
+
+DRIVING_STATE_AUTONOMOUS = 2
+DRIVING_STATE_STOP = 4
+CONTROL_FLAG_NORMAL = 0
+
+
+class ObstacleReactionNode(Node):
+    def __init__(self):
+        super().__init__('obstacle_reaction_node')
+
+        self.declare_parameter('stop_distance_m', 2.0)
+        # 해제 거리(히스테리시스): stop_distance_m 보다 커야 경계에서 정지/주행이 떨리지 않는다.
+        self.declare_parameter('release_distance_m', 3.0)
+        self.declare_parameter('confidence_threshold', 0.4)
+        # 탐지 두절 fail-safe: yolo26_detector는 10Hz 하트비트(물체 없어도 cls=-1 발행).
+        # 마지막 /detections 수신 후 이 시간을 넘기면 cmd_raw를 무시하고 정지.
+        # 기본 0.4s = 하트비트 4주기. [확인필요] 실 카메라 프레임레이트 보고 튜닝.
+        self.declare_parameter('detection_timeout_s', 0.4)
+
+        self._stop_dist = self.get_parameter('stop_distance_m').value
+        self._release_dist = self.get_parameter('release_distance_m').value
+        self._conf_thresh = self.get_parameter('confidence_threshold').value
+        self._det_timeout = self.get_parameter('detection_timeout_s').value
+        if self._release_dist < self._stop_dist:
+            self.get_logger().warn(
+                f'release_distance_m({self._release_dist}) < stop_distance_m({self._stop_dist}) '
+                '→ release를 stop 값으로 올림(히스테리시스 무효화 방지)')
+            self._release_dist = self._stop_dist
+
+        self._obstacle_stop = False
+        # 탐지 두절 상태. _last_det_time은 첫 /detections 수신 후부터 기록 —
+        # 한 번도 수신 전에는 두절 정지를 걸지 않는다(인지 없는 SIL 런치가 굳는 것 방지).
+        self._last_det_time = None
+        self._timeout_stop = False
+
+        self.create_subscription(
+            Float32MultiArray, '/path_tracker/cmd_raw', self._on_cmd, 10)
+        self.create_subscription(
+            Float32MultiArray, '/detections', self._on_detection, 10)
+
+        self._cmd_pub = self.create_publisher(
+            Float32MultiArray, '/path_tracker/cmd', 10)
+        self._dist_pub = self.create_publisher(
+            Float32, '/obstacle_distance', 10)
+
+    def _on_detection(self, msg: Float32MultiArray):
+        if len(msg.data) < 4:
+            return
+        self._last_det_time = time.monotonic()
+        cls_id = msg.data[0]
+        dist_m = msg.data[1]
+        conf   = msg.data[3]
+
+        detected = cls_id >= 0 and 0.0 < dist_m and conf >= self._conf_thresh
+        self._dist_pub.publish(Float32(data=float(dist_m) if detected else -1.0))
+
+        if not self._obstacle_stop:
+            if detected and dist_m <= self._stop_dist:
+                self._obstacle_stop = True
+                self.get_logger().warn(
+                    f'OBSTACLE: cls={int(cls_id)} dist={dist_m:.2f}m conf={conf:.2f} → STOP')
+        else:
+            # 해제는 release_distance_m 밖(또는 유효 탐지 없음)일 때만 — 진입/해제 히스테리시스
+            if not detected or dist_m > self._release_dist:
+                self._obstacle_stop = False
+                self.get_logger().info(
+                    f'OBSTACLE cleared (dist={dist_m:.2f}m, detected={detected}) → RESUME')
+
+    def _on_cmd(self, msg: Float32MultiArray):
+        if len(msg.data) < 4:
+            return
+        # 탐지 두절 fail-safe — 거리 게이트보다 우선. 탐지 복귀 시 거리 로직이 다시 인계.
+        if self._last_det_time is not None:
+            age = time.monotonic() - self._last_det_time
+            if age > self._det_timeout:
+                if not self._timeout_stop:
+                    self._timeout_stop = True
+                    self.get_logger().warn(
+                        f'PERCEPTION TIMEOUT: /detections {age:.2f}s 무수신 '
+                        f'(> {self._det_timeout}s) → STOP')
+                out = Float32MultiArray()
+                out.data = [0.0, msg.data[1],
+                            float(DRIVING_STATE_STOP), float(CONTROL_FLAG_NORMAL)]
+                self._cmd_pub.publish(out)
+                return
+            if self._timeout_stop:
+                self._timeout_stop = False
+                self.get_logger().info('perception resumed → 거리 게이트로 복귀')
+        if self._obstacle_stop:
+            out = Float32MultiArray()
+            out.data = [0.0, msg.data[1],
+                        float(DRIVING_STATE_STOP), float(CONTROL_FLAG_NORMAL)]
+            self._cmd_pub.publish(out)
+        else:
+            self._cmd_pub.publish(msg)
+
+
+def main(args=None):
+    rclpy.init(args=args)
+    node = ObstacleReactionNode()
+    try:
+        rclpy.spin(node)
+    finally:
+        node.destroy_node()
+        rclpy.shutdown()

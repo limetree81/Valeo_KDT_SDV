@@ -27,6 +27,8 @@ setup(
             "ui_command_node = valeo_can_bridge.ui_command_node:main",
             "jetson_telemetry_node = valeo_can_bridge.jetson_telemetry_node:main",
             "behavior_fsm_node = valeo_can_bridge.behavior_fsm_node:main",
+            "datum_node = valeo_can_bridge.datum_node:main",
+            "obstacle_reaction_node = valeo_can_bridge.obstacle_reaction_node:main",
         ],
     },
 )

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # [3-3] SLAM 검증 — 오도메트리 기반 slam_toolbox가 지도를 만드는지 + TF 사슬.
-#   대상: test_slam_toolbox/slam_launch.py 가 떠 있는 상태(실 /scan + CAN 오도메트리 필요).
+#   대상: test_slam_toolbox/slam_launch.py 실행 상태(실 /scan + CAN 오도메트리 필요).
 #   합격: /map 갱신 AND TF 사슬 map->odom(slam 출력)·odom->base(오도메트리)·
 #         base->laser(정적) 모두 존재. 어느 고리가 끊겼는지 콕 집어 보고한다.
 import os
@@ -56,10 +56,14 @@ rclpy.shutdown()
 
 # ---- 판정 (실패 사유를 구체적으로) ----
 if not have_scan_filtered:
-    T.info("주의: /scan_filtered 없음 — laser_filter 미동작(또는 /scan 없음)")
+    T.info("주의: /scan_filtered 없음 — laser_filter 출력 또는 /scan 입력을 확인")
 if not have_map:
-    T.failed("ROS_NO_TOPIC", "/map 없음 — slam_toolbox 미기동",
-             "ros2 launch test_slam_toolbox slam_launch.py")
+    T.failed(
+        "ROS_NO_TOPIC",
+        "/map 없음 — SLAM 지도 출력 토픽을 찾지 못함",
+        "1) SLAM launch 실행: ros2 launch test_slam_toolbox slam_launch.py\n"
+        "2) /scan 또는 /scan_filtered, odom→base_link TF가 있는지 확인",
+    )
 if not maps:
     T.failed("ROS_NO_MSG", "/map 갱신 없음 — SLAM이 지도를 못 만듦(스캔/TF 사슬 확인)")
 g = maps[-1]
@@ -71,11 +75,12 @@ missing = []
 if not m_odom:
     missing.append("%s->%s (slam_toolbox 위치추정 출력 없음)" % (F_MAP, F_ODOM))
 if not odom_base:
-    missing.append("%s->%s (오도메트리 can_odom_node 미동작 — 오도메트리가 SLAM에 안 들어감)" % (F_ODOM, F_BASE))
+    missing.append("%s->%s (오도메트리 TF 없음 — 1-3 CAN odom/IMU와 EKF 출력 확인)" % (F_ODOM, F_BASE))
 if not base_laser:
     missing.append("%s->%s (base_link->laser 정적 TF 없음 — 스캔 정합 불가)" % (F_BASE, F_LASER))
 if missing:
     T.failed("WIRING_GAP", "TF 사슬 끊김: " + "; ".join(missing),
-             "map->odom->base_link->laser 사슬이 모두 있어야 오도메트리 기반 SLAM이 성립한다")
+             "1) 1-1 LiDAR와 1-3 CAN odom/IMU를 먼저 통과\n"
+             "2) SLAM launch와 위치추정/TF 출력을 함께 확인")
 
 T.passed("오도메트리 기반 SLAM 동작: /map 생성 + TF 사슬(map->odom->base_link->laser) 완성")

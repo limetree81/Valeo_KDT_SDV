@@ -61,6 +61,21 @@ def test_normal_command_does_not_estop(node):
     assert msg is None
 
 
+def test_reserved_command_id_4_does_not_estop(node):
+    c = CanCodec()
+    veh_rx = can.interface.Bus(interface="virtual", channel=VEHICLE_CHANNEL)
+
+    sig = c.zeros("UI_Command")
+    sig["Command_Id"] = 4
+    sig["Estop_Command"] = 0
+    fid, data = c.encode("UI_Command", sig)
+    node.handle_frame(fid, data)
+
+    msg = veh_rx.recv(timeout=0.2)
+    veh_rx.shutdown()
+    assert msg is None
+
+
 def test_goal_pose_built_from_frame(node):
     c = CanCodec()
     sig = c.zeros("UI_Goal_Pose")

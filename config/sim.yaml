@@ -12,8 +12,8 @@ shared:
   can_interface: virtual
 
   # --- 시뮬 시작 자세 (sil_vehicle_sim 전용) ---
-  # route 83485 시작 접선. route_link_ids/map_offset_xy 를 바꾸면 함께 재산출.
-  initial_pose_xy_yaw: [0.0, 0.0, 0.2111]
+  # route 112525 시작 접선(datum 프레임). route_link_ids/map_offset_xy 를 바꾸면 함께 재산출.
+  initial_pose_xy_yaw: [106.4352, -46.3437, 3.0164]
 
   # 시뮬에서만 다르게 쓰고 싶은 값이 있으면 아래에 추가로 덮어쓴다. 예:
   #   target_speed_mps: 0.5      # 시뮬에서 더 천천히

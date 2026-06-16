@@ -137,3 +137,64 @@ def test_project_ego_single_vertex():
     proj = pp.project_ego([(2.0, 2.0)], 5.0, 6.0)
     assert proj["arclen"] == 0.0
     assert proj["dist"] == pytest.approx(5.0)
+
+
+# --- goal-approach speed ramp ----------------------------------------------
+
+def test_approach_speed_full_outside_slow_radius():
+    assert pp.approach_speed(5.0, 0.833, 2.0, 0.2) == 0.833
+
+
+def test_approach_speed_linear_taper_inside():
+    assert pp.approach_speed(1.0, 0.833, 2.0, 0.2) == pytest.approx(0.4165)
+
+
+def test_approach_speed_floors_at_min():
+    assert pp.approach_speed(0.1, 0.833, 2.0, 0.2) == 0.2
+
+
+def test_approach_speed_disabled_with_zero_radius():
+    assert pp.approach_speed(0.1, 0.833, 0.0, 0.2) == 0.833
+
+
+# --- avoidance maneuver geometry --------------------------------------------
+
+def test_maneuver_profile_zero_outside_window():
+    f = lambda s: pp.maneuver_offset_profile(s, 2.0, 2.5, 7.0, 2.5, 0.6)
+    assert f(1.9) == 0.0
+    assert f(2.0) == 0.0
+    assert f(9.5) == 0.0
+    assert f(12.0) == 0.0
+
+
+def test_maneuver_profile_holds_full_offset():
+    f = lambda s: pp.maneuver_offset_profile(s, 2.0, 2.5, 7.0, 2.5, 0.6)
+    assert f(4.5) == pytest.approx(0.6)   # ramp top
+    assert f(6.0) == pytest.approx(0.6)   # hold
+    assert f(7.0) == pytest.approx(0.6)   # hold end
+    assert f(3.25) == pytest.approx(0.3)  # ramp midpoint = half offset
+    assert f(8.25) == pytest.approx(0.3)  # return midpoint
+
+
+def test_maneuver_profile_short_hold_clamped_to_ramp_top():
+    # hold_end가 램프 정점보다 앞이어도 정점까지는 올라갔다가 내려온다
+    f = lambda s: pp.maneuver_offset_profile(s, 0.0, 2.0, 1.0, 2.0, 0.5)
+    assert f(2.0) == pytest.approx(0.5)
+    assert f(4.0) == 0.0
+
+
+def test_offset_path_straight_matches_profile():
+    base = [(0.2 * i, 0.0) for i in range(51)]  # 10 m straight, +x
+    f = lambda s: pp.maneuver_offset_profile(s, 2.0, 2.5, 7.0, 2.5, 0.6)
+    out = pp.offset_path(base, f)
+    for (bx, _), (ox, oy) in zip(base, out):
+        assert ox == pytest.approx(bx)            # 직선이라 x는 불변
+        assert oy == pytest.approx(f(bx))         # 좌(+y) 오프셋 = 프로파일
+
+
+def test_offset_path_right_side_negative():
+    base = [(0.2 * i, 0.0) for i in range(51)]
+    f = lambda s: pp.maneuver_offset_profile(s, 2.0, 2.5, 7.0, 2.5, -0.6)
+    out = pp.offset_path(base, f)
+    assert min(p[1] for p in out) == pytest.approx(-0.6)
+    assert max(p[1] for p in out) == pytest.approx(0.0)

@@ -1,10 +1,12 @@
 # WIP / stub - SIL only, not hardware-verified, pending review
-"""lidar_clusterer_node: /scan -> DBSCAN obstacle clusters -> /lidar_obstacles.
+"""lidar_clusterer_node: /scan -> DBSCAN obstacle clusters -> two outputs.
 
 Subscribes sensor_msgs/LaserScan on /scan (the sllidar driver's output, frame
 "laser"), clusters the 2-D points with DBSCAN(eps=0.3, min_samples=5) using the
-hardware-free core in clustering.py, and publishes one CUBE marker per cluster
-on /lidar_obstacles.
+hardware-free core in clustering.py, and publishes:
+
+  /lidar_obstacles         sensor_msgs/PointCloud2       (for the Nav2 costmap)
+  /lidar_obstacle_markers  visualization_msgs/MarkerArray (for RViz / debug)
 
 Ownership / boundary
 --------------------
@@ -14,23 +16,28 @@ the documented interface (architecture.md: lidar_clusterer | /lidar_obstacles |
 /scan) for the owners to review and take over -- the cluster geometry is not
 invented (DBSCAN constants are from project-report §3.4.2).
 
-OPEN INTERFACE DECISION (확인 필요)
------------------------------------
+OUTPUT FORMATS (확인 필요 — 토픽명/타입 협의 결과)
+------------------------------------------------
 The plan names the topic /lidar_obstacles and the per-obstacle output ("중심
-(x,y) + 바운딩 박스") but does NOT fix a ROS message type. This scaffold uses
-visualization_msgs/MarkerArray (CUBE per cluster: pose = centroid, scale = bbox)
-because it carries exactly center+bbox and is RViz-viewable with no custom msg
-package. The downstream consumer is the Nav2 controller / live costmap
-(architecture.md), which would more naturally want PointCloud2 or a costmap
-layer input -- so the final wire format must be confirmed with the perception
-team and 금경훈 (Nav2) before any hardware/integration run. Until then the node
-publishes MarkerArray only.
+(x,y) + 바운딩 박스") but does NOT fix a ROS message type. The downstream Nav2
+controller / live costmap (architecture.md) wants PointCloud2 (its obstacle
+layer marks/clears cells from PointCloud2/LaserScan, not MarkerArray), while a
+human debugger wants the discrete centroid+bbox view. So the node publishes
+BOTH:
+  - /lidar_obstacles = PointCloud2 of the clusters' member points (DBSCAN
+    inliers, i.e. /scan with noise removed) -> costmap. z=0 (2-D LiDAR).
+  - /lidar_obstacle_markers = MarkerArray, one CUBE per cluster (pose=centroid,
+    scale=bbox) -> RViz.
+Topic names confirmed with 송승민/팀; final costmap wiring still to be set with
+금경훈 (Nav2) before any hardware/integration run.
 """
 
 import rclpy
 from rclpy.node import Node
 
-from sensor_msgs.msg import LaserScan
+from sensor_msgs.msg import LaserScan, PointCloud2
+from sensor_msgs_py import point_cloud2
+from std_msgs.msg import Header
 from visualization_msgs.msg import Marker, MarkerArray
 
 from lidar_perception import clustering
@@ -46,8 +53,11 @@ class LidarClustererNode(Node):
 
         # --- topics / frame ---
         self.declare_parameter("scan_topic", "/scan")
+        # PointCloud2 (cluster member points) for the costmap.
         self.declare_parameter("obstacles_topic", "/lidar_obstacles")
-        # Markers inherit the scan's own frame; default matches the sllidar
+        # MarkerArray (centroid + bbox per cluster) for RViz / debug.
+        self.declare_parameter("markers_topic", "/lidar_obstacle_markers")
+        # Outputs inherit the scan's own frame; default matches the sllidar
         # launch default (frame_id "laser"). Overridden at runtime by the
         # incoming LaserScan header when present.
         self.declare_parameter("frame_id", "laser")
@@ -67,13 +77,17 @@ class LidarClustererNode(Node):
 
         scan_topic = self.get_parameter("scan_topic").value
         obstacles_topic = self.get_parameter("obstacles_topic").value
+        markers_topic = self.get_parameter("markers_topic").value
 
-        self.pub = self.create_publisher(MarkerArray, obstacles_topic, 10)
+        self.cloud_pub = self.create_publisher(PointCloud2, obstacles_topic, 10)
+        self.markers_pub = self.create_publisher(MarkerArray, markers_topic, 10)
         self.create_subscription(LaserScan, scan_topic, self._on_scan, 10)
 
         self.get_logger().info(
-            "lidar_clusterer up: %s -> %s, DBSCAN(eps=%.2f, min_samples=%d)"
-            % (scan_topic, obstacles_topic, self.eps, self.min_samples)
+            "lidar_clusterer up: %s -> %s (PointCloud2) + %s (MarkerArray), "
+            "DBSCAN(eps=%.2f, min_samples=%d)"
+            % (scan_topic, obstacles_topic, markers_topic,
+               self.eps, self.min_samples)
         )
 
     def _on_scan(self, msg):
@@ -83,7 +97,19 @@ class LidarClustererNode(Node):
             msg.range_min, msg.range_max,
         )
         clusters = clustering.cluster_points(points, self.eps, self.min_samples)
-        self.pub.publish(self._to_markers(clusters, frame, msg.header.stamp))
+        self.cloud_pub.publish(self._to_pointcloud(clusters, frame, msg.header.stamp))
+        self.markers_pub.publish(self._to_markers(clusters, frame, msg.header.stamp))
+
+    def _to_pointcloud(self, clusters, frame, stamp):
+        # Member points of every cluster (DBSCAN inliers = /scan minus noise),
+        # as xyz with z=0 since the LiDAR is 2-D. Feeds the costmap obstacle
+        # layer. Empty clusters -> empty cloud (clears nothing on its own).
+        header = Header()
+        header.frame_id = frame
+        header.stamp = stamp
+        pts = [(float(x), float(y), 0.0)
+               for c in clusters for (x, y) in c.points]
+        return point_cloud2.create_cloud_xyz32(header, pts)
 
     def _to_markers(self, clusters, frame, stamp):
         arr = MarkerArray()

@@ -1,5 +1,5 @@
 # WIP / stub - SIL only, not hardware-verified
-"""full_sil.launch: hd_path -> pure_pursuit -> sil_vehicle_sim -> can_uplink.
+"""full_sil.launch: hd_path -> pure_pursuit -> obstacle_reaction -> sil_vehicle_sim -> can_uplink.
 
 Extends sil_loop.launch by also bringing up can_uplink_node, so the whole
 software loop runs AND its off-vehicle telemetry (0x10D Ego_Pose / 0x104
@@ -13,9 +13,12 @@ Local frame (keeps ego and 0x10D Ego_X/Y inside the DBC +-327 m range):
   pure_pursuit_node needs no offset param -- it consumes /reference_path and
   /ego_pose, which are already in this shifted (pose) frame.
 
-  Defaults below are for centerline id 83485 (len 15.4 m), computed offline from
-  ~/maps/testarea_all_enu.json (chain_by_ids + resample). Override for a
-  different route -- do not hand-edit these to fabricated values.
+  Defaults below are the canonical demo route 112525 (len 219.5 m) in the fixed
+  system-datum frame (docs/decisions/2026-06-10_datum-fixed.md), computed offline
+  from ~/maps/testarea_all_enu.json (chain_by_ids + resample). 정본은
+  ~/ros2_ws/config/common.yaml(route_link_ids/map_offset_xy/initial_pose_xy_yaw)
+  — 동기 유지. Override for a different route -- do not hand-edit these to
+  fabricated values.
 
 CAN: can_uplink sends on `can_interface`/`can_channel`. Default is python-can
 `virtual`, which is IN-PROCESS only (an external sniffer in another process will
@@ -67,10 +70,23 @@ def _setup(context, *args, **kwargs):
             package="hd_planning", executable="hd_path_node", name="hd_path_node",
             output="screen", parameters=[hd_params],
         ),
+        # Same map_path/map_offset variables as hd_path_node so the background
+        # map and the route/ego stay in lockstep -- never edit one offset alone.
+        Node(
+            package="hd_planning", executable="hd_map_viz", name="hd_map_viz_node",
+            output="screen",
+            parameters=[{"map_path": map_path, "map_offset_xy": map_offset}],
+        ),
         Node(
             package="vehicle_control", executable="pure_pursuit_node",
             name="pure_pursuit_node", output="screen",
             parameters=[{"wheelbase_m": wheelbase}],
+        ),
+        # safety gate: /path_tracker/cmd_raw -> /path_tracker/cmd (장애물이면 speed=0+Stop).
+        # pure_pursuit가 cmd_raw로 내보내므로 이 노드 없이는 sim이 명령을 못 받는다.
+        Node(
+            package="valeo_can_bridge", executable="obstacle_reaction_node",
+            name="obstacle_reaction_node", output="screen",
         ),
         Node(
             package="vehicle_control", executable="sil_vehicle_sim",
@@ -94,12 +110,13 @@ def generate_launch_description():
         DeclareLaunchArgument(
             "map_path",
             default_value=os.path.expanduser("~/maps/testarea_all_enu.json")),
-        DeclareLaunchArgument("route_link_ids", default_value="83485"),
-        # = -(route 83485 start vertex in HD coords); brings the route to the
-        # local origin. Recompute offline if route_link_ids changes.
-        DeclareLaunchArgument("map_offset_xy", default_value="-1719.6452,-156.3222"),
-        DeclareLaunchArgument("initial_pose", default_value="0.0,0.0,0.2111"),
-        DeclareLaunchArgument("wheelbase", default_value="0.5"),  # UNMEASURED (확인 필요)
+        DeclareLaunchArgument("route_link_ids", default_value="112525"),
+        # = -(datum in HD/json ENU coords); the fixed system datum becomes the
+        # local origin. Recompute offline if the datum changes.
+        DeclareLaunchArgument("map_offset_xy", default_value="-658.3400,-195.8560"),
+        # route 112525 start pose in the datum frame (offline-computed).
+        DeclareLaunchArgument("initial_pose", default_value="106.4352,-46.3437,3.0164"),
+        DeclareLaunchArgument("wheelbase", default_value="0.61"),  # [실측] common.yaml 동기
         DeclareLaunchArgument("can_interface", default_value="virtual"),
         DeclareLaunchArgument("can_channel", default_value="sil_full_can"),
         DeclareLaunchArgument("can_bitrate", default_value="500000"),

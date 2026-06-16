@@ -101,3 +101,94 @@ def test_behavior_stop_and_wait_when_uncertain():
 def test_behavior_unknown_input_holds():
     b = BehaviorFSM()
     assert b.update(obstacle_present=None) == "LANE_FOLLOW"
+
+
+def test_behavior_nudge_full_cycle_with_executor_status():
+    """기동 중에는 게이트 미러(False)가 아니라 실행기 진행도가 전이 근거."""
+    b = BehaviorFSM()
+    b.update(obstacle_present=True)                                  # OBSTACLE_STOP
+    assert b.update(obstacle_present=True, nudge_possible=True) == "NUDGE"
+    # 게이트가 버블 모드로 바뀌어 미러가 False여도 PASS 중에는 NUDGE 유지
+    assert b.update(obstacle_present=False, maneuver_status="PASS") == "NUDGE"
+    assert b.update(obstacle_present=False, maneuver_status="RETURN") == "RESUME"
+    # 복귀 램프 중에는 RESUME 유지, DONE이면 LANE_FOLLOW
+    assert b.update(obstacle_present=False, maneuver_status="RETURN") == "RESUME"
+    assert b.update(obstacle_present=False, maneuver_status="DONE") == "LANE_FOLLOW"
+
+
+def test_behavior_bubble_abort_is_debounced():
+    """PASS 중 버블 정지(미러 True)는 2회 연속이어야 기동 중단."""
+    b = BehaviorFSM()
+    b.update(obstacle_present=True)
+    b.update(obstacle_present=True, nudge_possible=True)             # NUDGE
+    assert b.update(obstacle_present=True, maneuver_status="PASS") == "NUDGE"   # 1회: 유지
+    assert b.update(obstacle_present=True, maneuver_status="PASS") == "OBSTACLE_STOP"  # 2회: 중단
+
+
+def test_behavior_overtake_uses_same_completion_path():
+    b = BehaviorFSM()
+    b.update(obstacle_present=True)
+    assert b.update(obstacle_present=True, opposite_lane_clear=True) == "OVERTAKE"
+    assert b.update(obstacle_present=False, maneuver_status="PASS") == "OVERTAKE"
+    assert b.update(obstacle_present=False, maneuver_status="DONE") == "RESUME"
+    assert b.update(obstacle_present=False, maneuver_status="DONE") == "LANE_FOLLOW"
+
+
+# --- node level (obstacle wiring + persistent event log) -------------------
+
+import pytest
+import rclpy
+from std_msgs.msg import Bool
+
+from valeo_can_bridge.behavior_fsm_node import BehaviorFsmNode
+
+
+@pytest.fixture(scope="module")
+def ros_context():
+    rclpy.init()
+    yield
+    rclpy.shutdown()
+
+
+@pytest.fixture
+def node(ros_context, tmp_path):
+    n = BehaviorFsmNode()
+    n.event_log_path = str(tmp_path / "disengagements.csv")  # isolate the CSV
+    n._behaviors = []
+    n.mode_pub.publish = lambda m: None
+    n.behavior_pub.publish = lambda m: n._behaviors.append(m.data)
+    n.event_pub.publish = lambda m: None
+    yield n, tmp_path / "disengagements.csv"
+    n.destroy_node()
+
+
+def test_obstacle_input_drives_behavior(node):
+    n, _ = node
+    n._on_obstacle(Bool(data=True))   # gate says: obstacle stop active
+    n._evaluate()
+    assert n._behaviors[-1] == "OBSTACLE_STOP"
+    n._on_obstacle(Bool(data=False))  # gate released
+    n._evaluate()
+    assert n._behaviors[-1] == "RESUME"
+    n._evaluate()
+    assert n._behaviors[-1] == "LANE_FOLLOW"
+
+
+def test_stale_obstacle_input_holds_state(node):
+    n, _ = node
+    n._on_obstacle(Bool(data=True))
+    n._evaluate()
+    assert n._behaviors[-1] == "OBSTACLE_STOP"
+    n._last_obstacle_t -= 10.0        # input goes stale -> unknown -> hold
+    n._evaluate()
+    assert n._behaviors[-1] == "OBSTACLE_STOP"
+
+
+def test_disengagement_event_is_persisted(node):
+    n, log_path = node
+    n._last_scan_t = n._now_s() - 10.0  # /scan stale -> STOP + disengagement
+    n._evaluate()
+    text = log_path.read_text()
+    assert "Sensor_Fail" in text and "LiDAR_Fail" in text
+    assert text.splitlines()[0].startswith("timestamp,")
+    assert ",1" in text.splitlines()[1]  # disengaged flag

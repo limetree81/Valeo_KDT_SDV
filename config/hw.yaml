@@ -14,10 +14,10 @@ shared:
 
   # --- 실 센서 시리얼 (sim에는 없음) ---
   # [환경] GPS (MicoAir M10, CP2102 USB-TTL)
-  gps_port: /dev/ttyUSB0
+  gps_port: /dev/serial/by-id/usb-Silicon_Labs_CP2102_USB_to_UART_Bridge_Controller_0001-if00-port0
   gps_baud: 115200
-  # [환경] RPLIDAR C1 (UART 460800). GPS가 ttyUSB0이라 기본 분리.
-  lidar_serial_port: /dev/ttyUSB1
+  # [환경] RPLIDAR C1 (UART 460800). USB 순서 대신 by-id 고정 경로를 쓴다.
+  lidar_serial_port: /dev/serial/by-id/usb-Silicon_Labs_CP2102N_USB_to_UART_Bridge_Controller_c4699a05086ff01199dc4d9b1045c30f-if00-port0
   lidar_serial_baudrate: 460800
   # [환경] 전방 카메라 장치 번호 (camera_node는 현재 하드코딩이라 참고용)
   camera_device: 0

@@ -5,7 +5,8 @@
   localization can_bridge_node(/wheel/odom,/imu/data + 0x010 TX) + dual EKF
   perception   yolo26_detector -> adapter, lidar_clusterer, occupancy_grid
   planning     hd_path_node(/reference_path)   [hd_map_enabled gate]
-  control      pure_pursuit_node -> /path_tracker/cmd -> can_bridge_node(0x010)
+  control      pure_pursuit_node -> /path_tracker/cmd_raw -> obstacle_reaction_node
+               -> /path_tracker/cmd -> can_bridge_node(0x010)
   safety       behavior_fsm_node, edge_optimizer
   vision lane  lane_fusion_node(/lane/center_deviation)
   telemetry    can_uplink, ui_command, jetson_telemetry, kpi_logger, rear_monitor
@@ -60,7 +61,22 @@ def _setup(context, *args, **kwargs):
         parameters=[{"port": s["gps_port"], "baud": int(s["gps_baud"])}]))
     nodes.append(Node(
         package="valeo_odom_bridge", executable="gps_enu_bridge",
-        name="gps_enu_bridge", output="log"))
+        name="gps_enu_bridge", output="log",
+        parameters=[{
+            "coordinate_model": s["gps_coordinate_model"],
+            "datum_lat": float(s["datum_lat"]),
+            "datum_lon": float(s["datum_lon"]),
+            "datum_alt": float(s["datum_alt"]),
+            "min_fix_status": int(s["gps_min_fix_status"]),
+            "require_known_covariance": bool(s["gps_require_known_covariance"]),
+            "min_horizontal_covariance_m2": float(s["gps_min_horizontal_covariance_m2"]),
+            "min_vertical_covariance_m2": float(s["gps_min_vertical_covariance_m2"]),
+            "default_horizontal_covariance_m2": float(s["gps_default_horizontal_covariance_m2"]),
+            "default_vertical_covariance_m2": float(s["gps_default_vertical_covariance_m2"]),
+            "max_horizontal_covariance_m2": float(s["gps_max_horizontal_covariance_m2"]),
+            "max_vertical_covariance_m2": float(s["gps_max_vertical_covariance_m2"]),
+            "max_datum_distance_m": float(s["gps_max_datum_distance_m"]),
+        }]))
 
     # ----- in-vehicle CAN: odom/imu RX + 0x010 command TX -----------------
     nodes.append(Node(
@@ -146,8 +162,41 @@ def _setup(context, *args, **kwargs):
             "max_steer_deg": float(s["max_steer_deg"]),
             "target_speed_mps": float(s["target_speed_mps"]),
             "goal_radius": float(s["goal_radius_m"]),
+            "slow_radius_m": float(s["pp_slow_radius_m"]),
+            "min_speed_mps": float(s["pp_min_speed_mps"]),
+            "cte_kp": float(s["pp_cte_kp"]),
+            "cte_ki": float(s["pp_cte_ki"]),
+            "cte_kd": float(s["pp_cte_kd"]),
+            "lookahead_min": float(s["pp_lookahead_min_m"]),
+            "lookahead_max": float(s["pp_lookahead_max_m"]),
             "use_lane_correction": bool(s["use_lane_correction"]),
             "lane_correction_gain": float(s["lane_correction_gain"]),
+            "lane_dev_timeout_s": float(s["lane_dev_timeout_s"]),
+            "maneuver_side": s["maneuver_side"],
+            "maneuver_nudge_offset_m": float(s["maneuver_nudge_offset_m"]),
+            "maneuver_overtake_offset_m": float(s["maneuver_overtake_offset_m"]),
+            "maneuver_ramp_m": float(s["maneuver_ramp_m"]),
+            "maneuver_clear_after_m": float(s["maneuver_clear_after_m"]),
+        }]))
+
+    # safety gate: /path_tracker/cmd_raw -> obstacle_reaction -> /path_tracker/cmd(0x010 경로)
+    nodes.append(Node(
+        package="valeo_can_bridge", executable="obstacle_reaction_node",
+        name="obstacle_reaction_node", output="screen", parameters=[{
+            "stop_distance_m": float(s["obstacle_stop_distance_m"]),
+            "release_distance_m": float(s["obstacle_release_distance_m"]),
+            "confidence_threshold": float(s["obstacle_confidence_threshold"]),
+            "detection_timeout_s": float(s["obstacle_detection_timeout_s"]),
+            "corridor_half_width_m": float(s["obstacle_corridor_half_width_m"]),
+            "lidar_timeout_s": float(s["obstacle_lidar_timeout_s"]),
+            "maneuver_side": s["maneuver_side"],
+            "maneuver_nudge_offset_m": float(s["maneuver_nudge_offset_m"]),
+            "maneuver_overtake_offset_m": float(s["maneuver_overtake_offset_m"]),
+            "maneuver_nudge_range_m": float(s["maneuver_nudge_range_m"]),
+            "maneuver_overtake_range_m": float(s["maneuver_overtake_range_m"]),
+            "maneuver_bubble_long_m": float(s["maneuver_bubble_long_m"]),
+            "maneuver_bubble_half_m": float(s["maneuver_bubble_half_m"]),
+            "maneuver_min_trigger_dist_m": float(s["maneuver_min_trigger_dist_m"]),
         }]))
 
     # ----- safety ---------------------------------------------------------
@@ -160,6 +209,8 @@ def _setup(context, *args, **kwargs):
             "to_lidar_lat_ms": float(s["fsm_to_lidar_latency_ms"]),
             "scan_timeout_ms": float(s["fsm_scan_timeout_ms"]),
             "camera_timeout_ms": float(s["fsm_camera_timeout_ms"]),
+            "obstacle_input_timeout_s": float(s["fsm_obstacle_input_timeout_s"]),
+            "event_log_path": s["fsm_event_log"],
         }],
         remappings=[("/system_metrics", "/perception/inference_latency_ms")]))
     nodes.append(Node(
@@ -178,8 +229,11 @@ def _setup(context, *args, **kwargs):
         name="lane_fusion_node", output="log", parameters=[{
             "udp_port_left": int(s["lane_udp_port_left"]),
             "udp_port_right": int(s["lane_udp_port_right"]),
-            "packet_format": s["lane_packet_format"],
-            "px_to_m": float(s["lane_px_to_m"]),
+            "centered_distance_mm": float(s["lane_centered_distance_mm"]),
+            "min_conf": int(s["lane_min_conf"]),
+            "stale_after_ms": float(s["lane_stale_after_ms"]),
+            "hold_timeout_ms": float(s["lane_hold_timeout_ms"]),
+            "max_lateral_speed_mmps": float(s["lane_max_lateral_speed_mmps"]),
             "center_offset_m": float(s["lane_center_offset_m"]),
         }]))
 
@@ -190,9 +244,7 @@ def _setup(context, *args, **kwargs):
             "can_interface": s["can_interface"],
             "can_channel": s["can_channel_outvehicle"],
             "can_bitrate": int(s["can_bitrate"]),
-        }],
-        remappings=[("/detections", "/perception/detections_int"),
-                    ("/system_metrics", "/perception/inference_latency_ms")]))
+        }]))
     nodes.append(Node(
         package="valeo_can_bridge", executable="ui_command_node",
         name="ui_command_node", output="log", parameters=[{

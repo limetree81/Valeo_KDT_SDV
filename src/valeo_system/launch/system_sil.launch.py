@@ -50,8 +50,42 @@ def _setup(context, *args, **kwargs):
             "max_steer_deg": float(s["max_steer_deg"]),
             "target_speed_mps": float(s["target_speed_mps"]),
             "goal_radius": float(s["goal_radius_m"]),
+            "slow_radius_m": float(s["pp_slow_radius_m"]),
+            "min_speed_mps": float(s["pp_min_speed_mps"]),
+            "cte_kp": float(s["pp_cte_kp"]),
+            "cte_ki": float(s["pp_cte_ki"]),
+            "cte_kd": float(s["pp_cte_kd"]),
+            "lookahead_min": float(s["pp_lookahead_min_m"]),
+            "lookahead_max": float(s["pp_lookahead_max_m"]),
             "use_lane_correction": bool(s["use_lane_correction"]),
             "lane_correction_gain": float(s["lane_correction_gain"]),
+            "lane_dev_timeout_s": float(s["lane_dev_timeout_s"]),
+            "maneuver_side": s["maneuver_side"],
+            "maneuver_nudge_offset_m": float(s["maneuver_nudge_offset_m"]),
+            "maneuver_overtake_offset_m": float(s["maneuver_overtake_offset_m"]),
+            "maneuver_ramp_m": float(s["maneuver_ramp_m"]),
+            "maneuver_clear_after_m": float(s["maneuver_clear_after_m"]),
+        }]))
+
+    # safety gate: pure_pursuit(/path_tracker/cmd_raw) -> obstacle_reaction
+    # -> /path_tracker/cmd -> sil_vehicle_sim. /detections 임계 안 장애물이면 speed=0+Stop.
+    nodes.append(Node(
+        package="valeo_can_bridge", executable="obstacle_reaction_node",
+        name="obstacle_reaction_node", output="screen", parameters=[{
+            "stop_distance_m": float(s["obstacle_stop_distance_m"]),
+            "release_distance_m": float(s["obstacle_release_distance_m"]),
+            "confidence_threshold": float(s["obstacle_confidence_threshold"]),
+            "detection_timeout_s": float(s["obstacle_detection_timeout_s"]),
+            "corridor_half_width_m": float(s["obstacle_corridor_half_width_m"]),
+            "lidar_timeout_s": float(s["obstacle_lidar_timeout_s"]),
+            "maneuver_side": s["maneuver_side"],
+            "maneuver_nudge_offset_m": float(s["maneuver_nudge_offset_m"]),
+            "maneuver_overtake_offset_m": float(s["maneuver_overtake_offset_m"]),
+            "maneuver_nudge_range_m": float(s["maneuver_nudge_range_m"]),
+            "maneuver_overtake_range_m": float(s["maneuver_overtake_range_m"]),
+            "maneuver_bubble_long_m": float(s["maneuver_bubble_long_m"]),
+            "maneuver_bubble_half_m": float(s["maneuver_bubble_half_m"]),
+            "maneuver_min_trigger_dist_m": float(s["maneuver_min_trigger_dist_m"]),
         }]))
 
     nodes.append(Node(
@@ -98,6 +132,8 @@ def _setup(context, *args, **kwargs):
             "to_lidar_lat_ms": float(s["fsm_to_lidar_latency_ms"]),
             "scan_timeout_ms": float(s["fsm_scan_timeout_ms"]),
             "camera_timeout_ms": float(s["fsm_camera_timeout_ms"]),
+            "obstacle_input_timeout_s": float(s["fsm_obstacle_input_timeout_s"]),
+            "event_log_path": s["fsm_event_log"],
         }],
         remappings=[("/system_metrics", "/perception/inference_latency_ms")]))
 
@@ -120,8 +156,11 @@ def _setup(context, *args, **kwargs):
         name="lane_fusion_node", output="log", parameters=[{
             "udp_port_left": int(s["lane_udp_port_left"]),
             "udp_port_right": int(s["lane_udp_port_right"]),
-            "packet_format": s["lane_packet_format"],
-            "px_to_m": float(s["lane_px_to_m"]),
+            "centered_distance_mm": float(s["lane_centered_distance_mm"]),
+            "min_conf": int(s["lane_min_conf"]),
+            "stale_after_ms": float(s["lane_stale_after_ms"]),
+            "hold_timeout_ms": float(s["lane_hold_timeout_ms"]),
+            "max_lateral_speed_mmps": float(s["lane_max_lateral_speed_mmps"]),
             "center_offset_m": float(s["lane_center_offset_m"]),
         }]))
 

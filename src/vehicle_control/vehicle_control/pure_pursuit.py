@@ -147,3 +147,63 @@ def at_goal(path, ex, ey, goal_radius):
     if len(path) < 2:
         return True
     return remaining_distance(path, ex, ey) <= goal_radius
+
+
+def approach_speed(remaining, v_target, slow_radius, v_min):
+    """Goal-approach speed ramp: linear taper inside ``slow_radius``.
+
+    Outside slow_radius -> v_target. Inside, scale linearly with the remaining
+    distance but never below v_min (low-speed actuator deadband; the actual
+    stop is the at_goal() cut, not this ramp). slow_radius <= 0 disables.
+    """
+    if slow_radius <= 0.0 or remaining >= slow_radius:
+        return v_target
+    return max(v_min, v_target * (remaining / slow_radius))
+
+
+def maneuver_offset_profile(s, s_start, ramp_out, hold_end, ramp_in, d):
+    """Lateral offset (left +) at station ``s`` for an avoidance maneuver.
+
+    Cosine ramp 0 -> d over [s_start, s_start+ramp_out], hold d until
+    hold_end, cosine ramp back to 0 over [hold_end, hold_end+ramp_in].
+    hold_end shorter than the ramp top is clamped up (degenerate short
+    maneuver). Peak ramp curvature ~ (d/2)*(pi/ramp)^2 -- a ramp shorter
+    than the steering limit allows (max_steer 11 deg -> min turn radius
+    3.1 m) just saturates the tracker into a full-lock arc, i.e. the
+    physical maximum lateral effort (useful when run-up is short).
+    """
+    top = s_start + ramp_out
+    hold_end = max(hold_end, top)
+    if s <= s_start or s >= hold_end + ramp_in:
+        return 0.0
+    if s < top:
+        return d * 0.5 * (1.0 - math.cos(math.pi * (s - s_start) / ramp_out))
+    if s <= hold_end:
+        return d
+    return d * 0.5 * (1.0 + math.cos(math.pi * (s - hold_end) / ramp_in))
+
+
+def offset_path(path, offset_fn):
+    """Shift each vertex along its LEFT normal by ``offset_fn(arclen)``.
+
+    Tangent per vertex = central difference (one-sided at the ends) so the
+    offset polyline stays smooth across segment joins. Returns a new list of
+    (x, y); the input is not modified.
+    """
+    if len(path) < 2:
+        return [tuple(p) for p in path]
+    s = cumulative_arclen(path)
+    n = len(path)
+    out = []
+    for i in range(n):
+        ax, ay = path[max(0, i - 1)]
+        bx, by = path[min(n - 1, i + 1)]
+        tx, ty = bx - ax, by - ay
+        norm = math.hypot(tx, ty)
+        if norm == 0.0:
+            tx, ty = 1.0, 0.0
+        else:
+            tx, ty = tx / norm, ty / norm
+        d = offset_fn(s[i])
+        out.append((path[i][0] - ty * d, path[i][1] + tx * d))
+    return out

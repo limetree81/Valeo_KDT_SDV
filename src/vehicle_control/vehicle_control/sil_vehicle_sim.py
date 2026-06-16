@@ -50,7 +50,7 @@ class SilVehicleSim(Node):
         # vehicle_params 값은 실측 미검증). 0.5 m is a kids' ride-on placeholder;
         # MUST be measured before any hardware run. (확인 필요)  Keep identical to
         # the controller's wheelbase_m so the loop is self-consistent in SIL.
-        self.declare_parameter("wheelbase_m", 0.5)
+        self.declare_parameter("wheelbase_m", 0.61)  # [실측] common.yaml 동기
         self.declare_parameter("frame_id", "map")
         self.declare_parameter("base_frame", "base_link")
         # Initial ego pose [x, y, yaw] in ENU metres. Default [0,0,0] is a neutral

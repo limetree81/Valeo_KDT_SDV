@@ -3,7 +3,9 @@
 
 Subscribes /reference_path (nav_msgs/Path from hd_path_node) and an ego pose
 (PoseStamped), runs Pure Pursuit, and publishes the control command on
-/path_tracker/cmd as std_msgs/Float32MultiArray. The command layout/units were
+/path_tracker/cmd_raw as std_msgs/Float32MultiArray. obstacle_reaction_node
+(valeo_can_bridge) gates it to /path_tracker/cmd, which can_bridge_node /
+sil_vehicle_sim consume. The command layout/units were
 read from valeo_can_bridge/can_bridge_node.py (the 0x010 transmitter), NOT
 invented:
 
@@ -13,10 +15,11 @@ invented:
     [2] Driving_State_Cmd  (DBC VAL_: 0 Idle, 2 Autonomous, 4 Stop, ...)
     [3] Control_Flag       (DBC VAL_: 0 Normal, 1 Encoder_Reset, 255 E_Stop)
 
-Also publishes cross-track error on /path_error (Float32, metres; later the
-source for 0x102 Path_Error in mm). SIL stub: acts only when an ego pose
-actually arrives (no publisher exists yet). Geometry is in pure_pursuit.py and
-is unit-tested without ROS.
+Also publishes cross-track error on /path_error (Float32, metres; the source
+for 0x102 Path_Error in mm). Acts only when an ego pose actually arrives
+(SIL: sil_vehicle_sim, 실차: odom_to_ego_node). Longitudinal = goal-approach
+linear decel ramp; lateral residual = optional PID trim on cte (default 0 =
+pure PP). Geometry is in pure_pursuit.py and is unit-tested without ROS.
 """
 
 import math
@@ -26,7 +29,7 @@ from rclpy.node import Node
 
 from geometry_msgs.msg import PoseStamped
 from nav_msgs.msg import Path
-from std_msgs.msg import Float32, Float32MultiArray
+from std_msgs.msg import Float32, Float32MultiArray, String
 
 from vehicle_control import pure_pursuit as pp
 
@@ -48,37 +51,60 @@ class PurePursuitNode(Node):
     def __init__(self):
         super().__init__("pure_pursuit_node")
 
-        # --- look-ahead (speed-proportional), docs/modules/ros2-nav-slam.md ---
-        # Anchors there: 3 km/h -> 0.4 m, 5 km/h -> 0.7 m. Affine fit in SI
-        # (v in m/s): Ld = 0.54*v - 0.05 (0.833 m/s -> 0.40, 1.389 m/s -> 0.70).
+        # --- look-ahead (speed-proportional) ---
+        # Affine fit Ld = 0.54*v - 0.05 from docs/modules/ros2-nav-slam.md anchors
+        # (3 km/h -> 0.4 m, 5 km/h -> 0.7 m).
         self.declare_parameter("lookahead_gain", 0.54)     # s (m per m/s), from doc fit
         self.declare_parameter("lookahead_offset", -0.05)  # m, from doc fit
-        # Clamp: floor at the 3 km/h doc value so Ld stays positive near v=0;
-        # cap a little above the 5 km/h value. No separate doc number -> params.
-        self.declare_parameter("lookahead_min", 0.4)       # m (= doc 3 km/h value)
-        self.declare_parameter("lookahead_max", 1.0)       # m, margin above 0.7
+        # Floor/cap: the doc anchor 0.4 m predates the measured steering limit
+        # (max_steer 11 deg -> min turn radius L/tan(11°) = 3.1 m). At Ld=0.4 the
+        # clamped controller limit-cycles (SIL 2026-06-10: cruise CTE 0.187 m);
+        # Ld floor 0.8 damps it (0.021 m). 3~5 km/h에선 사실상 Ld=0.8 상수.
+        # 정본: common.yaml pp_lookahead_min_m/pp_lookahead_max_m (동기 유지).
+        self.declare_parameter("lookahead_min", 0.8)       # m, SIL-tuned for 11 deg
+        self.declare_parameter("lookahead_max", 1.2)       # m
 
         # --- speed: operating range is 3~5 km/h (docs/00_project-overview.md).
         # Default to the conservative low end, 3 km/h = 0.833 m/s.
         self.declare_parameter("target_speed_mps", 0.833)
 
         # --- bicycle model geometry ---
-        # WHEELBASE IS UNMEASURED. docs/project-status.md: vehicle_params.yaml
-        # values "설정값일 뿐 실측 미검증", to be confirmed by 금경훈/송승민.
-        # Note wheel_track_m=0.501 there is TRACK WIDTH (lateral), NOT the
-        # longitudinal wheelbase Pure Pursuit needs. 0.5 m below is a rough
-        # placeholder for a kids' ride-on car -- MUST be measured before any
-        # hardware run.  (확인 필요)
-        self.declare_parameter("wheelbase_m", 0.5)
-        # Max steering clamp. Mechanical limit unmeasured (확인 필요); manual
-        # 0x010 cansend tests reached +-30 deg (~/.bash_history), so 30 deg is a
-        # conservative default clamp until the real limit is measured.
-        self.declare_parameter("max_steer_deg", 30.0)
+        # [실측] 정본은 ~/ros2_ws/config/common.yaml (wheelbase_m 0.61) — 기본값을
+        # 그와 동기 유지한다(CLAUDE.md: 노드 기본값·런치는 common.yaml과 동기).
+        self.declare_parameter("wheelbase_m", 0.61)
+        # [실측] 등가 조향각 한계 11 deg (common.yaml max_steer_deg와 동기).
+        self.declare_parameter("max_steer_deg", 11.0)
 
-        # --- goal stop ---
+        # --- goal stop / approach ---
         # No doc value for the stop radius -> param. 0.3 m is a low-speed stop
         # tolerance (the path end is already the goal projection from hd_path_node).
         self.declare_parameter("goal_radius", 0.3)
+        # Goal-approach linear decel ramp (docs 수치 없음 -> param, [확인필요] 실차 튜닝).
+        # slow_radius 안에서 잔여거리에 비례해 감속, min_speed 밑으로는 내리지 않는다
+        # (저속 액추에이터 데드밴드 미측정 — 정지는 at_goal 컷이 담당).
+        self.declare_parameter("slow_radius_m", 2.0)
+        self.declare_parameter("min_speed_mps", 0.2)
+
+        # --- PID residual correction on cross-track error (report: "PID는 잔차
+        # 보정에만") --- 부호: cte는 왼쪽 +, 조향은 좌회전 + -> 잔차 트림은 -cte 방향.
+        # 무잡음 SIL에선 정상상태 잔차가 없어 이득 효과를 검증할 수 없다 -> 기본 0
+        # (= 순수 Pure Pursuit, 기존 검증 동작 유지). 실차 튜닝 항목 [확인필요].
+        self.declare_parameter("cte_kp", 0.0)   # rad per m
+        self.declare_parameter("cte_ki", 0.0)   # rad per (m*s)
+        self.declare_parameter("cte_kd", 0.0)   # rad per (m/s)
+        self.declare_parameter("cte_i_limit", 0.05)  # |ki*integral| clamp (rad)
+
+        # --- avoidance maneuver executor (NUDGE/OVERTAKE, behavior FSM 연동) ---
+        # /behavior_state가 NUDGE/OVERTAKE가 되면 기준 경로에 측방 오프셋 프로파일을
+        # 입혀 활성 경로로 교체하고(/maneuver/status: IDLE/PASS/RETURN/DONE 발행),
+        # 통과 후 복귀한다. 판정(nudge_possible 등)은 게이트 소유 — 여기는 실행만.
+        # 인터페이스: ~/team-guide/docs/decisions/2026-06-10_fsm-control-interface.md
+        # [확인필요] 오프셋·램프는 SIL 튜닝값 — 실차(조향한계 11°, 정지거리 2m) 검증 전.
+        self.declare_parameter("maneuver_side", "left")        # 회피 방향(코스 협의)
+        self.declare_parameter("maneuver_nudge_offset_m", 0.6)
+        self.declare_parameter("maneuver_overtake_offset_m", 1.0)
+        self.declare_parameter("maneuver_ramp_m", 2.5)         # 코사인 램프 길이
+        self.declare_parameter("maneuver_clear_after_m", 1.0)  # 장애물 지나 유지 거리
 
         # --- rate: report output is /cmd_vel at 20 Hz (docs/project-report.md). ---
         self.declare_parameter("control_rate_hz", 20.0)
@@ -104,21 +130,42 @@ class PurePursuitNode(Node):
         self.wheelbase_m = float(self.get_parameter("wheelbase_m").value)
         self.max_steer_rad = math.radians(float(self.get_parameter("max_steer_deg").value))
         self.goal_radius = float(self.get_parameter("goal_radius").value)
+        self.slow_radius_m = float(self.get_parameter("slow_radius_m").value)
+        self.min_speed_mps = float(self.get_parameter("min_speed_mps").value)
+        self.cte_kp = float(self.get_parameter("cte_kp").value)
+        self.cte_ki = float(self.get_parameter("cte_ki").value)
+        self.cte_kd = float(self.get_parameter("cte_kd").value)
+        self.cte_i_limit = float(self.get_parameter("cte_i_limit").value)
         self.control_rate_hz = float(self.get_parameter("control_rate_hz").value)
         self.ego_pose_topic = self.get_parameter("ego_pose_topic").value
         self.use_lane_correction = bool(self.get_parameter("use_lane_correction").value)
         self.lane_correction_gain = float(self.get_parameter("lane_correction_gain").value)
+        self.maneuver_side = str(self.get_parameter("maneuver_side").value)
+        self.maneuver_nudge_offset_m = float(self.get_parameter("maneuver_nudge_offset_m").value)
+        self.maneuver_overtake_offset_m = float(self.get_parameter("maneuver_overtake_offset_m").value)
+        self.maneuver_ramp_m = float(self.get_parameter("maneuver_ramp_m").value)
+        self.maneuver_clear_after_m = float(self.get_parameter("maneuver_clear_after_m").value)
 
         # --- runtime state ---
-        self.path = None     # list of (x, y)
+        self.path = None     # ACTIVE path (기동 중엔 오프셋 경로), list of (x, y)
+        self._base_path = None  # /reference_path 원본 (기동 복귀 기준)
         self.ego = None      # (x, y, yaw)
         self.lane_dev = None  # metres, signed (only if correction enabled)
+        self._cte_integral = 0.0  # m*s (PID residual)
+        self._cte_prev = None     # m, for the derivative term
+        self._behavior = None       # /behavior_state 최신값
+        self._obstacle_dist = None  # /obstacle_distance 최신값(m, -1=없음)
+        self._mnv = None            # 활성 기동 {kind, hold_end, end} or None
+        self._mnv_phase = "IDLE"    # IDLE | PASS | RETURN | DONE
 
         # --- pub/sub ---
-        self.cmd_pub = self.create_publisher(Float32MultiArray, "/path_tracker/cmd", 10)
+        self.cmd_pub = self.create_publisher(Float32MultiArray, "/path_tracker/cmd_raw", 10)
         self.error_pub = self.create_publisher(Float32, "/path_error", 10)
+        self.status_pub = self.create_publisher(String, "/maneuver/status", 10)
         self.create_subscription(Path, "/reference_path", self._on_path, 10)
         self.create_subscription(PoseStamped, self.ego_pose_topic, self._on_ego, 10)
+        self.create_subscription(String, "/behavior_state", self._on_behavior, 10)
+        self.create_subscription(Float32, "/obstacle_distance", self._on_obstacle_distance, 10)
         if self.use_lane_correction:
             topic = self.get_parameter("lane_center_deviation_topic").value
             self.create_subscription(Float32, topic, self._on_lane, 10)
@@ -127,15 +174,22 @@ class PurePursuitNode(Node):
         period = 1.0 / self.control_rate_hz if self.control_rate_hz > 0 else 0.05
         self.create_timer(period, self._tick)
         self.get_logger().info(
-            "pure_pursuit_node up: wheelbase=%.3f m (UNMEASURED placeholder), "
-            "max_steer=%.1f deg, target_speed=%.3f m/s, ego_topic=%s"
+            "pure_pursuit_node up: wheelbase=%.3f m, max_steer=%.1f deg, "
+            "target_speed=%.3f m/s, slow_radius=%.1f m, ego_topic=%s"
             % (self.wheelbase_m, math.degrees(self.max_steer_rad),
-               self.target_speed_mps, self.ego_pose_topic)
+               self.target_speed_mps, self.slow_radius_m, self.ego_pose_topic)
         )
 
     # ----- callbacks -----
     def _on_path(self, msg):
-        self.path = [(p.pose.position.x, p.pose.position.y) for p in msg.poses]
+        pts = [(p.pose.position.x, p.pose.position.y) for p in msg.poses]
+        if pts == self._base_path:
+            return  # hd_path 주기 재발행(동일 경로) — 활성(기동 포함) 경로 유지
+        self._base_path = pts
+        self._maneuver_reset()
+        self.path = pts
+        self._cte_integral = 0.0  # 새 경로 = 새 잔차 기준 (적분 이월 방지)
+        self._cte_prev = None
 
     def _on_ego(self, msg):
         yaw = yaw_from_quat(msg.pose.orientation)
@@ -144,12 +198,81 @@ class PurePursuitNode(Node):
     def _on_lane(self, msg):
         self.lane_dev = float(msg.data)
 
+    def _on_behavior(self, msg):
+        self._behavior = msg.data
+
+    def _on_obstacle_distance(self, msg):
+        self._obstacle_dist = float(msg.data)
+
+    # ----- avoidance maneuver executor -----
+    def _maneuver_reset(self):
+        self._mnv = None
+        self._mnv_phase = "IDLE"
+
+    def _maneuver_start(self, kind):
+        """기준 경로에 측방 오프셋 프로파일을 입혀 활성 경로로 교체."""
+        ex, ey, _ = self.ego
+        proj = pp.project_ego(self._base_path, ex, ey)
+        s0 = proj["arclen"]
+        d = (self.maneuver_nudge_offset_m if kind == "NUDGE"
+             else self.maneuver_overtake_offset_m)
+        if self.maneuver_side == "right":
+            d = -d
+        # 진입 램프는 가용 도움닫기(장애물까지 거리)에 맞춰 줄인다 — 짧은 램프는
+        # 추종기를 조기 포화시켜 풀랙 선회(물리적 최대 횡이동)로 동작한다.
+        # 복귀 램프는 여유가 있으므로 파라미터 길이 그대로.
+        ramp_out = min(self.maneuver_ramp_m, max(1.0, self._obstacle_dist))
+        ramp_in = self.maneuver_ramp_m
+        hold_end = max(s0 + self._obstacle_dist + self.maneuver_clear_after_m,
+                       s0 + ramp_out)
+        self.path = pp.offset_path(
+            self._base_path,
+            lambda s: pp.maneuver_offset_profile(s, s0, ramp_out, hold_end,
+                                                 ramp_in, d))
+        self._mnv = {"kind": kind, "hold_end": hold_end, "end": hold_end + ramp_in}
+        self._mnv_phase = "PASS"
+        self._cte_integral = 0.0
+        self._cte_prev = None
+        self.get_logger().warn(
+            f"MANEUVER {kind} start: offset={d:+.2f}m s0={s0:.2f} "
+            f"obstacle@+{self._obstacle_dist:.2f}m hold_end={hold_end:.2f}")
+
+    def _update_maneuver(self):
+        """행동 FSM 상태에 따라 기동 시작/진행/복귀. self._mnv_phase 갱신."""
+        beh = self._behavior
+        if self._mnv is None:
+            if (beh in ("NUDGE", "OVERTAKE") and self._base_path
+                    and self._obstacle_dist is not None and self._obstacle_dist > 0.0):
+                self._maneuver_start(beh)
+            return
+        # 활성 기동: 원본 경로 기준 진행도로 위상 판단
+        ex, ey, _ = self.ego
+        s = pp.project_ego(self._base_path, ex, ey)["arclen"]
+        if s >= self._mnv["end"]:
+            self._mnv_phase = "DONE"
+        elif s >= self._mnv["hold_end"]:
+            self._mnv_phase = "RETURN"
+        else:
+            self._mnv_phase = "PASS"
+        # FSM이 기동을 중단시킴(버블 정지 등) 또는 완료 후 LANE_FOLLOW 복귀
+        if beh not in ("NUDGE", "OVERTAKE", "RESUME"):
+            done = self._mnv_phase == "DONE"
+            self.path = self._base_path
+            self._maneuver_reset()
+            self._cte_integral = 0.0
+            self._cte_prev = None
+            if not done:
+                self.get_logger().warn(f"MANEUVER aborted (behavior={beh}) → 원경로 복귀")
+
     # ----- main loop -----
     def _tick(self):
         if self.ego is None:
             return  # no ego pose yet -> do nothing
         if self.path is None or len(self.path) < 2:
             return  # no usable reference path
+
+        self._update_maneuver()
+        self.status_pub.publish(String(data=self._mnv_phase))
 
         ex, ey, eyaw = self.ego
 
@@ -161,23 +284,43 @@ class PurePursuitNode(Node):
 
         # goal / path-end -> stop
         if pp.at_goal(self.path, ex, ey, self.goal_radius):
+            self._cte_integral = 0.0
+            self._cte_prev = None
             self._publish_cmd(0.0, 0.0, DRIVING_STATE_STOP)
             return
 
         proj = pp.project_ego(self.path, ex, ey)
-        ld = pp.lookahead_distance(self.target_speed_mps, self.lookahead_gain,
+
+        # longitudinal: linear decel ramp on goal approach (slow_radius/min_speed)
+        remaining = max(0.0, pp.cumulative_arclen(self.path)[-1] - proj["arclen"])
+        v_cmd = pp.approach_speed(remaining, self.target_speed_mps,
+                                  self.slow_radius_m, self.min_speed_mps)
+
+        ld = pp.lookahead_distance(v_cmd, self.lookahead_gain,
                                    self.lookahead_offset, self.lookahead_min,
                                    self.lookahead_max)
         target, _ = pp.find_lookahead_point(self.path, proj["arclen"], ld)
         kappa, _ = pp.pursuit_curvature(ex, ey, eyaw, target[0], target[1], ld)
         delta = pp.steering_angle(kappa, self.wheelbase_m)
 
+        # PID residual trim (report: PID는 잔차 보정에만). cte left+, steer left+
+        # -> trim opposes cte. Gains default 0 = pure PP (검증 동작 유지).
+        if self.cte_kp or self.cte_ki or self.cte_kd:
+            dt = 1.0 / self.control_rate_hz if self.control_rate_hz > 0 else 0.05
+            self._cte_integral += cte * dt
+            if self.cte_ki > 0.0:  # anti-windup: |ki*I| <= i_limit
+                cap = self.cte_i_limit / self.cte_ki
+                self._cte_integral = max(-cap, min(cap, self._cte_integral))
+            d_cte = 0.0 if self._cte_prev is None else (cte - self._cte_prev) / dt
+            self._cte_prev = cte
+            delta -= (self.cte_kp * cte + self.cte_ki * self._cte_integral
+                      + self.cte_kd * d_cte)
+
         if self.use_lane_correction and self.lane_dev is not None:
             delta += self.lane_correction_gain * self.lane_dev
 
         delta = pp.clamp_steer(delta, self.max_steer_rad)
-        self._publish_cmd(self.target_speed_mps, math.degrees(delta),
-                          DRIVING_STATE_AUTONOMOUS)
+        self._publish_cmd(v_cmd, math.degrees(delta), DRIVING_STATE_AUTONOMOUS)
 
     def _publish_cmd(self, speed_mps, steering_deg, driving_state):
         msg = Float32MultiArray()

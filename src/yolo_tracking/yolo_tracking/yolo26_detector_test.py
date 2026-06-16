@@ -19,7 +19,7 @@ class Yolo26DetectorNode(Node):
         self.detection_pub = self.create_publisher(Int32MultiArray, '/detections', 10)
         self.metrics_pub = self.create_publisher(Float32, '/system_metrics', 10)
         
-        self.get_logger().info("🚀 [FPS 기준 제어] YOLO26 동적 ROS2 시스템을 시작합니다. (종료 키: q)")
+        self.get_logger().info("🚀 [FPS 기준 제어] YOLO26 동적 ROS2 시스템을 시작합니다. (추적 정지 / 종료 키: q)")
 
         # 1. 초기 모델 설정 (가볍고 빠른 nINT8로 시작)
         self.current_model = YOLO("/home/jet2/Desktop/project/nINT8.engine", task="detect")
@@ -54,7 +54,7 @@ class Yolo26DetectorNode(Node):
             if self.annotated_frame is not None:
                 cv2.imshow("YOLO26 FPS Switch Monitor", self.annotated_frame)
             
-            # 💡 [핵심 추가] 추론 안 하는 프레임에서도 q 키를 누르면 즉시 강제 종료 강제 예외 발생
+            # 추론 안 하는 프레임에서도 q 키를 누르면 즉시 강제 종료 강제 예외 발생
             if cv2.waitKey(1) & 0xFF == ord('q'):
                 self.get_logger().warn("👋 사용자가 'q' 키를 눌러 시스템을 종료합니다.")
                 raise KeyboardInterrupt
@@ -63,8 +63,9 @@ class Yolo26DetectorNode(Node):
         # --- ⏱️ 실시간 순수 FPS 측정 ---
         start_time = time.time()
         
-        # [사각지대 보정 융합] .track 기능과 conf=0.15 사양 반영
-        results = self.current_model.track(frame, persist=True, tracker="bytetrack.yaml", conf=0.15, verbose=False)
+        # 💡 [핵심 수정] .track() 대신 일반 추론 함수를 사용하여 객체 추적(인덱스 부여) 기능을 끕니다.
+        # conf=0.15 사양은 그대로 유지하여 사각지대 검출력을 유지합니다.
+        results = self.current_model(frame, conf=0.15, verbose=False)
         
         latency = (time.time() - start_time) * 1000  # ms 단위 지연시간
         
@@ -110,9 +111,9 @@ class Yolo26DetectorNode(Node):
                 self.last_switch_time = current_time
                 self.fps_history.clear()
 
-        # 📡 [토픽 발행 2] 객체 검출 좌표 발행
+        # 📡 [토픽 발행 2] 현재 화면에서 검출된 객체 좌표 발행
         if results[0].boxes is not None and len(results[0].boxes) > 0:
-            box = results[0].boxes[0]
+            box = results[0].boxes[0]  
             cls_id = int(box.cls[0].item())
             xywh = box.xywh[0].tolist()
             x_center = int(xywh[0])
@@ -132,11 +133,11 @@ class Yolo26DetectorNode(Node):
         if cooldown_left > 0:
             cv2.putText(frame, f"Lock: {cooldown_left:.1f}s", (20, 110), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 255, 255), 2)
 
-        # 객체 인식 결과 바운딩 박스 그리기 및 화면 출력
+        # 객체 인식 결과 바운딩 박스 그리기 및 화면 출력 (추적 ID 번호가 뜨지 않고 깔끔해집니다)
         self.annotated_frame = results[0].plot(img=frame)
         cv2.imshow("YOLO26 FPS Switch Monitor", self.annotated_frame)
         
-        # 💡 [핵심 추가] 추론을 마친 프레임 시점에서도 q 키를 누르면 강제 인터럽트 발생
+        # 추론을 마친 프레임 시점에서도 q 키를 누르면 강제 인터럽트 발생
         if cv2.waitKey(1) & 0xFF == ord('q'):
             self.get_logger().warn("👋 사용자가 'q' 키를 눌러 시스템을 종료합니다.")
             raise KeyboardInterrupt
@@ -154,7 +155,6 @@ def main(args=None):
     try:
         rclpy.spin(node)
     except (KeyboardInterrupt, SystemExit):
-        # q 키를 눌렀을 때 터미널에 지저분한 에러 트레이스 없이 깔끔하게 통과 처리
         pass
     finally:
         node.destroy_node()

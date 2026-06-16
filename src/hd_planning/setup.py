@@ -22,6 +22,7 @@ setup(
     entry_points={
         "console_scripts": [
             "hd_path_node = hd_planning.hd_path_node:main",
+            "hd_map_viz = hd_planning.hd_map_viz_node:main",
         ],
     },
 )

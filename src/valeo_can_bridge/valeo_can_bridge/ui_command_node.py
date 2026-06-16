@@ -103,8 +103,8 @@ class UiCommandNode(Node):
 
     def _handle_ui_command(self, sig: dict):
         self.get_logger().info(f"UI_Command: {sig}")
-        # Estop_Command: 1 = E_Stop_Request (also Command_Id 4 = E_Stop)
-        estop = raw_int(sig.get("Estop_Command", 0)) == 1 or raw_int(sig.get("Command_Id", 0)) == 4
+        # UI_Command has one E-stop request path: Estop_Command=1.
+        estop = raw_int(sig.get("Estop_Command", 0)) == 1
         if estop:
             self._send_estop()
         # Precision_Mode / Model_Select / Amcl_Command / Destination_Select are

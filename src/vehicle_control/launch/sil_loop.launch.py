@@ -1,5 +1,5 @@
 # WIP / stub - SIL only, not hardware-verified, pending review
-"""SIL loop launch: hd_path_node -> pure_pursuit_node -> sil_vehicle_sim.
+"""SIL loop launch: hd_path_node -> pure_pursuit_node -> obstacle_reaction_node -> sil_vehicle_sim.
 
 Brings up the planner, the controller, and the kinematic vehicle stand-in so the
 plan+control chain runs over the real HD map entirely in software. The sim
@@ -14,7 +14,9 @@ Args (all overridable, e.g. `route_link_ids:=54874,84921`):
   wheelbase         m, shared by controller + sim (UNMEASURED placeholder, 확인 필요)
 
 NOTE: this is a software-only verification loop. /ego_pose here is a perfect
-kinematic stand-in, not real localization.
+kinematic stand-in, not real localization. hd_path_node's map_offset_xy default
+is now the fixed system datum (common.yaml 정본) -- initial_pose/goal are in the
+datum frame, not raw HD/json coords.
 """
 
 import os
@@ -65,6 +67,12 @@ def _setup(context, *args, **kwargs):
             name="pure_pursuit_node", output="screen",
             parameters=[{"wheelbase_m": wheelbase}],
         ),
+        # safety gate: /path_tracker/cmd_raw -> /path_tracker/cmd (장애물이면 speed=0+Stop).
+        # pure_pursuit가 cmd_raw로 내보내므로 이 노드 없이는 sim이 명령을 못 받는다.
+        Node(
+            package="valeo_can_bridge", executable="obstacle_reaction_node",
+            name="obstacle_reaction_node", output="screen",
+        ),
         Node(
             package="vehicle_control", executable="sil_vehicle_sim",
             name="sil_vehicle_sim", output="screen",
@@ -96,6 +104,6 @@ def generate_launch_description():
         DeclareLaunchArgument("route_link_ids", default_value=""),
         DeclareLaunchArgument("initial_pose", default_value="0.0,0.0,0.0"),
         DeclareLaunchArgument("goal", default_value=""),
-        DeclareLaunchArgument("wheelbase", default_value="0.5"),  # UNMEASURED (확인 필요)
+        DeclareLaunchArgument("wheelbase", default_value="0.583"),
         OpaqueFunction(function=_setup),
     ])

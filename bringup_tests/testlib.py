@@ -9,7 +9,7 @@
 실패 코드(FailCode) — "왜 실패했는지"를 한눈에:
     ENV_NO_ROS      ROS2 환경 미설정 / rclpy import 실패
     ENV_DEPS        파이썬 의존 패키지 없음
-    ROS_NO_TOPIC    기대 토픽이 존재하지 않음 (발행 노드 미기동)
+    ROS_NO_TOPIC    자동 실행 후에도 기대 토픽이 존재하지 않음
     ROS_NO_MSG      토픽은 있으나 제한시간 내 메시지 없음
     ROS_STALE       메시지가 너무 오래됨/끊김
     VAL_RANGE       값이 기대 범위를 벗어남
@@ -18,13 +18,15 @@
     CAN_NO_FRAMES   버스에서 프레임이 안 보임
     WIRING_GAP      파이프라인 미연결(발행자만 있고 구독자 없음 등)
     CFG_PROBLEM     설정 값 누락/비현실적
-    NODE_DOWN       기대 노드가 떠 있지 않음
+    NODE_DOWN       기대 노드 또는 테스트가 실행한 노드가 죽음
     NEED_MANUAL     자동 판정 불가 — 사람이 눈으로 확인해야 함
 """
 
 import subprocess
 import sys
 import time
+import os
+import signal
 
 
 # ----- 표준 결과 출력 -------------------------------------------------------
@@ -43,7 +45,10 @@ def _finish(status, code, reason, hint, exit_code):
     if reason:
         print("REASON: %s" % reason)
     if hint:
-        print("HINT  : %s" % hint)
+        lines = str(hint).splitlines()
+        print("HINT  : %s" % lines[0])
+        for line in lines[1:]:
+            print("        %s" % line)
     print("=" * 60)
     sys.exit(exit_code)
 
@@ -100,6 +105,7 @@ class RosTester:
         import rclpy
         from rclpy.node import Node
         self._rclpy = rclpy
+        self._children = []
         rclpy.init()
         self.node = Node(name)
 
@@ -107,16 +113,73 @@ class RosTester:
         return self
 
     def __exit__(self, *a):
-        self.node.destroy_node()
-        self._rclpy.shutdown()
+        self.stop_children()
+        try:
+            self.node.destroy_node()
+        finally:
+            try:
+                self._rclpy.shutdown()
+            except Exception:
+                pass
 
-    def topic_types(self):
+    def topic_types(self, discovery_seconds=0.5):
         # 디스커버리에 잠깐 시간을 준다
-        self._spin(0.5)
+        self._spin(discovery_seconds)
         return dict(self.node.get_topic_names_and_types())
 
-    def has_topic(self, topic):
-        return topic in self.topic_types()
+    def has_topic(self, topic, timeout_s=3.0):
+        # ROS 2 DDS discovery can lag for a fresh test node. Retry so tests do
+        # not fail just because the graph snapshot was taken too early.
+        end = time.monotonic() + timeout_s
+        while True:
+            if topic in self.topic_types(discovery_seconds=0.2):
+                return True
+            if time.monotonic() >= end:
+                return False
+
+    def ensure_topic(self, topic, command, timeout_s=10.0, label=None, hint=""):
+        """Start command only when topic is absent, then wait for discovery."""
+        if self.has_topic(topic):
+            info("%s 발견 — 기존 노드 사용" % topic)
+            return False
+
+        name = label or " ".join(command)
+        info("%s 없음 — 자동 실행: %s (최대 %.0fs 대기)" % (topic, name, timeout_s))
+        env = os.environ.copy()
+        env.setdefault("ROS_LOG_DIR", "/tmp/ros2_bringup_test_logs")
+        os.makedirs(env["ROS_LOG_DIR"], exist_ok=True)
+        proc = subprocess.Popen(
+            command,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            env=env,
+            start_new_session=True,
+        )
+        self._children.append((name, proc))
+        end = time.monotonic() + timeout_s
+        while time.monotonic() < end:
+            if proc.poll() is not None:
+                failed("NODE_DOWN", "%s 자동 실행 프로세스가 종료됨(rc=%s)" % (name, proc.returncode), hint)
+            if self.has_topic(topic, timeout_s=0.5):
+                info("%s 발견 — 워밍업/메시지 수신 단계로 진행" % topic)
+                return True
+        failed("ROS_NO_TOPIC", "%s 자동 실행 후에도 %s 토픽 없음" % (name, topic), hint)
+
+    def stop_children(self):
+        for name, proc in reversed(self._children):
+            if proc.poll() is not None:
+                continue
+            info("테스트가 실행한 프로세스 종료: %s" % name)
+            try:
+                os.killpg(proc.pid, signal.SIGINT)
+                proc.wait(timeout=3)
+            except Exception:
+                try:
+                    os.killpg(proc.pid, signal.SIGTERM)
+                    proc.wait(timeout=2)
+                except Exception:
+                    os.killpg(proc.pid, signal.SIGKILL)
+        self._children = []
 
     def publisher_count(self, topic):
         return self.node.count_publishers(topic)
@@ -126,12 +189,43 @@ class RosTester:
 
     def collect(self, topic, msg_type, seconds=3.0):
         """topic에서 seconds 동안 메시지를 모아 리스트로 반환."""
+        got = self.collect_timed(topic, msg_type, seconds=seconds)
+        return [m for _, m in got]
+
+    def collect_timed(self, topic, msg_type, seconds=3.0, min_count=None):
+        """topic에서 메시지와 수신 시각을 모은다. min_count가 차면 일찍 끝낸다."""
         got = []
         sub = self.node.create_subscription(
-            msg_type, topic, lambda m: got.append(m), 10)
-        self._spin(seconds)
+            msg_type, topic, lambda m: got.append((time.monotonic(), m)), 10)
+        end = time.monotonic() + seconds
+        while time.monotonic() < end:
+            self._rclpy.spin_once(self.node, timeout_sec=0.1)
+            if min_count is not None and len(got) >= min_count:
+                break
         self.node.destroy_subscription(sub)
         return got
+
+    def wait_for_messages(self, topic, msg_type, min_count=1, timeout_s=10.0, label=None, hint=""):
+        """Wait until at least min_count messages arrive, or fail with a useful hint."""
+        name = label or topic
+        info("%s 메시지 대기: 최소 %d개, 최대 %.0fs" % (name, min_count, timeout_s))
+        got = self.collect_timed(topic, msg_type, seconds=timeout_s, min_count=min_count)
+        if len(got) < min_count:
+            failed(
+                "ROS_NO_MSG",
+                "%s 메시지 부족: %d/%d개 수신" % (name, len(got), min_count),
+                hint,
+            )
+        return got
+
+    @staticmethod
+    def observed_rate(timed_msgs):
+        if len(timed_msgs) < 2:
+            return 0.0
+        span = timed_msgs[-1][0] - timed_msgs[0][0]
+        if span <= 0.0:
+            return 0.0
+        return (len(timed_msgs) - 1) / span
 
     def _spin(self, seconds):
         end = time.monotonic() + seconds
