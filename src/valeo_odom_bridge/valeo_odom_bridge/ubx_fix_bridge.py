@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
 
+import math
 import struct
 
 import rclpy
 from rclpy.node import Node
 from sensor_msgs.msg import NavSatFix, NavSatStatus
+from std_msgs.msg import Float32MultiArray
 import serial
 
 
@@ -14,6 +16,14 @@ UBX_SYNC_2 = 0x62
 UBX_CLASS_NAV = 0x01
 UBX_ID_NAV_PVT = 0x07
 UBX_NAV_PVT_LEN = 92
+
+
+def normalize_angle(angle: float) -> float:
+    return math.atan2(math.sin(angle), math.cos(angle))
+
+
+def heading_deg_north_to_enu_yaw_rad(heading_deg: float) -> float:
+    return normalize_angle(math.radians(90.0 - heading_deg))
 
 
 class UbxFixBridge(Node):
@@ -29,6 +39,7 @@ class UbxFixBridge(Node):
         self.frame_id = self.get_parameter('frame_id').value
 
         self.fix_pub = self.create_publisher(NavSatFix, '/fix', 10)
+        self.heading_pub = self.create_publisher(Float32MultiArray, '/gps/heading', 10)
 
         self.ser = serial.Serial(
             port=self.port,
@@ -111,6 +122,9 @@ class UbxFixBridge(Node):
         height_msl_raw = struct.unpack_from('<i', p, 36)[0]
         h_acc_raw = struct.unpack_from('<I', p, 40)[0]
         v_acc_raw = struct.unpack_from('<I', p, 44)[0]
+        g_speed_raw = struct.unpack_from('<i', p, 60)[0]
+        head_mot_raw = struct.unpack_from('<i', p, 64)[0]
+        head_acc_raw = struct.unpack_from('<I', p, 72)[0]
 
         latitude = lat_raw * 1e-7
         longitude = lon_raw * 1e-7
@@ -118,6 +132,10 @@ class UbxFixBridge(Node):
 
         h_acc_m = h_acc_raw * 0.001
         v_acc_m = v_acc_raw * 0.001
+        ground_speed_mps = g_speed_raw * 0.001
+        heading_deg = head_mot_raw * 1e-5
+        heading_acc_rad = math.radians(head_acc_raw * 1e-5)
+        heading_yaw_rad = heading_deg_north_to_enu_yaw_rad(heading_deg)
 
         gnss_fix_ok = (flags & 0x01) != 0
 
@@ -143,6 +161,14 @@ class UbxFixBridge(Node):
         msg.position_covariance_type = NavSatFix.COVARIANCE_TYPE_DIAGONAL_KNOWN
 
         self.fix_pub.publish(msg)
+        heading_msg = Float32MultiArray()
+        heading_msg.data = [
+            float(heading_yaw_rad),
+            float(ground_speed_mps),
+            float(heading_acc_rad),
+            1.0 if (gnss_fix_ok and fix_type >= 2) else 0.0,
+        ]
+        self.heading_pub.publish(heading_msg)
 
         self.last_fix_type = fix_type
         self.last_num_sv = num_sv
@@ -151,6 +177,9 @@ class UbxFixBridge(Node):
         self.last_h_acc = h_acc_m
         self.last_v_acc = v_acc_m
         self.last_gnss_fix_ok = gnss_fix_ok
+        self.last_ground_speed_mps = ground_speed_mps
+        self.last_heading_deg = heading_deg
+        self.last_heading_acc_deg = math.degrees(heading_acc_rad)
 
     def print_debug(self):
         fix_type = getattr(self, 'last_fix_type', None)
@@ -159,11 +188,16 @@ class UbxFixBridge(Node):
         lon = getattr(self, 'last_lon', 0.0)
         h_acc = getattr(self, 'last_h_acc', 0.0)
         gnss_ok = getattr(self, 'last_gnss_fix_ok', False)
+        ground_speed_mps = getattr(self, 'last_ground_speed_mps', 0.0)
+        heading_deg = getattr(self, 'last_heading_deg', 0.0)
+        heading_acc_deg = getattr(self, 'last_heading_acc_deg', 0.0)
 
         self.get_logger().info(
             f'RX_PVT={self.rx_pvt_count} VALID={self.valid_fix_count} | '
             f'fix_type={fix_type} gnss_ok={gnss_ok} sv={num_sv} | '
-            f'lat={lat:.7f} lon={lon:.7f} hAcc={h_acc:.2f}m'
+            f'lat={lat:.7f} lon={lon:.7f} hAcc={h_acc:.2f}m | '
+            f'gSpeed={ground_speed_mps:.2f}mps headMot={heading_deg:.2f}deg '
+            f'headAcc={heading_acc_deg:.2f}deg'
         )
 
 

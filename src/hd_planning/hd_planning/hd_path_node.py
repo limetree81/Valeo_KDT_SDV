@@ -96,6 +96,9 @@ class HdPathNode(Node):
         # id -> [fromnodeid, tonodeid]). 있으면 유향(역주행 차단), 없으면 무방향 폴백.
         # 빈 문자열이면 map_path와 같은 폴더의 route_topology_2023.json을 찾는다.
         self.declare_parameter("route_topology_path", "")
+        # 차로변경 간선 추가 비용(m). 불필요한 차선 변경 억제용. 회전(노드 연속)은
+        # through 간선이라 패널티 없음. 데모 구간(짧은 회랑+소수 회전)에 맞춘 값.
+        self.declare_parameter("lane_change_penalty_m", 8.0)
 
         self.map_path = self.get_parameter("map_path").value
         off = list(self.get_parameter("map_offset_xy").value)
@@ -110,6 +113,7 @@ class HdPathNode(Node):
         self.routable_layers = set(self.get_parameter("routable_layers").value)
         self.route_eps_m = float(self.get_parameter("route_eps_m").value)
         self.route_topology_path = self.get_parameter("route_topology_path").value
+        self.lane_change_penalty_m = float(self.get_parameter("lane_change_penalty_m").value)
 
         # --- load HD map and apply the map->pose offset once ---
         hd = load_hd_map(self.map_path)
@@ -225,6 +229,7 @@ class HdPathNode(Node):
                 self.routable_links, self.ego_xy, self.goal_xy,
                 self.route_eps_m, topology=self.route_topology,
                 lane_adjacency=self.route_lane_adjacency,
+                lane_penalty=self.lane_change_penalty_m,
             )
             raw = geom.chain_by_ids(self.routable_links, ids)
         except (ValueError, KeyError) as exc:

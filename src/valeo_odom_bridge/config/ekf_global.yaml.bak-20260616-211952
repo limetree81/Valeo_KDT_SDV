@@ -1,0 +1,72 @@
+ekf_global_node:
+  ros__parameters:
+    frequency: 30.0
+    sensor_timeout: 0.3
+    two_d_mode: true
+    publish_tf: true
+
+    map_frame: map
+    odom_frame: odom
+    base_link_frame: base_link
+    world_frame: map
+
+    odom0: /wheel/odom
+    odom0_config: [
+      false, false, false,
+      false, false, false,
+      true, false, false,
+      false, false, false,
+      false, false, false
+    ]
+    odom0_queue_size: 10
+    odom0_differential: false
+    odom0_relative: false
+    odom0_nodelay: true
+
+    odom1: /odometry/gps
+    odom1_config: [
+      true, true, false,
+      false, false, false,
+      false, false, false,
+      false, false, false,
+      false, false, false
+    ]
+    odom1_queue_size: 10
+    odom1_differential: false
+    odom1_relative: false
+    odom1_nodelay: true
+
+    # BNO055(/imu/data): 절대 yaw(보조) + yaw rate. 나침반(imu1)이 주 절대방위,
+    #   BNO055 yaw는 보조/폴백(나침반 실패·간섭 시 앵커 유지). 두 절대 yaw는 EKF가
+    #   공분산 가중으로 융합(나침반을 더 신뢰하려면 yaw_stddev↓ 또는 BNO055 공분산↑).
+    imu0: /imu/data
+    imu0_config: [
+      false, false, false,
+      false, false, true,
+      false, false, false,
+      false, false, true,
+      false, false, false
+    ]
+    imu0_queue_size: 10
+    imu0_differential: false
+    imu0_relative: false
+    imu0_nodelay: true
+    imu0_remove_gravitational_acceleration: false
+
+    # 지자기 나침반(/imu/mag, compass_node) — 절대 yaw 1개만 융합(드리프트 보정).
+    #   ★ 프레임/부호 미검증: 실차에서 GPS course heading과 대조해 잠글 것.
+    #   되돌리려면 imu1 제거 + imu0 yaw(인덱스5) true 복구(백업 .bak-...-compass).
+    imu1: /imu/mag
+    imu1_config: [
+      false, false, false,
+      false, false, true,
+      false, false, false,
+      false, false, false,
+      false, false, false
+    ]
+    imu1_queue_size: 10
+    imu1_differential: false
+    imu1_relative: false
+    imu1_nodelay: true
+
+    print_diagnostics: true

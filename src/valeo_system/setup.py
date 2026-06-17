@@ -26,6 +26,7 @@ setup(
             "rear_monitor_node = valeo_system.rear_monitor_node:main",
             "perception_adapter_node = valeo_system.perception_adapter_node:main",
             "odom_to_ego_node = valeo_system.odom_to_ego_node:main",
+            "control_debug_node = valeo_system.control_debug_node:main",
         ],
     },
 )

@@ -32,6 +32,7 @@ setup(
             'can_odom_bridge = valeo_odom_bridge.can_odom_bridge:main',
             'ubx_fix_bridge = valeo_odom_bridge.ubx_fix_bridge:main',
             'gps_enu_bridge = valeo_odom_bridge.gps_enu_bridge:main',
+            'compass_node = valeo_odom_bridge.compass_node:main',
         ],
     },
 )

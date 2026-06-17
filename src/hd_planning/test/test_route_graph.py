@@ -105,3 +105,33 @@ def test_lane_change_enables_reach():
 def test_without_lane_change_parallel_lane_unreachable():
     with pytest.raises(ValueError):
         rg.route_link_ids(LINKS_L, (1.0, 0.0), (1.0, 1.0), topology=TOPO_L)
+
+
+# --- lane-change penalty -------------------------------------------------------
+# G is reachable two ways into its fromnode 'nx':
+#   via lane change:  A -lane-> P (short) -> G     cost = len(P)+len(G)+penalty
+#   staying in lane:  A -> B (long) -> G           cost = len(B)+len(G)
+# With no penalty the short lane-change route wins; a big penalty flips it to the
+# in-lane route (turns are through edges and stay unpenalised).
+LINKS_PEN = {
+    "A": [(0.0, 0.0), (10.0, 0.0)],
+    "B": [(10.0, 0.0), (30.0, 0.0)],   # long in-lane continuation
+    "P": [(0.0, 1.0), (5.0, 1.0)],     # short parallel lane
+    "G": [(30.0, 0.0), (40.0, 0.0)],
+}
+TOPO_PEN = {"A": ("n0", "n1"), "B": ("n1", "nx"), "P": ("pm", "nx"), "G": ("nx", "ng")}
+LANE_PEN = {"A": ["P"], "P": ["A"]}
+
+
+def test_no_penalty_takes_lane_change_shortcut():
+    assert rg.route_link_ids(
+        LINKS_PEN, (1.0, 0.0), (35.0, 0.0),
+        topology=TOPO_PEN, lane_adjacency=LANE_PEN, lane_penalty=0.0,
+    ) == ["A", "P", "G"]
+
+
+def test_high_penalty_stays_in_lane():
+    assert rg.route_link_ids(
+        LINKS_PEN, (1.0, 0.0), (35.0, 0.0),
+        topology=TOPO_PEN, lane_adjacency=LANE_PEN, lane_penalty=20.0,
+    ) == ["A", "B", "G"]

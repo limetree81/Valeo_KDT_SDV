@@ -90,6 +90,14 @@ class ObstacleReactionNode(Node):
         self._mnv_bubble_long = self.get_parameter('maneuver_bubble_long_m').value
         self._mnv_bubble_half = self.get_parameter('maneuver_bubble_half_m').value
         self._mnv_min_trigger = self.get_parameter('maneuver_min_trigger_dist_m').value
+        # 급정거 완화: 정지 시 감속 기울기 제한(m/s²). 0=비활성(즉시 정지).
+        #   E-stop/비상버블은 예외(즉시). [확인필요] 실차 정지 품질 보고 튜닝.
+        self.declare_parameter('decel_limit_mps2', 1.0)
+        self._decel_limit = float(self.get_parameter('decel_limit_mps2').value)
+        # 저속 버즈존 스냅(mm/s): 정지 감속 램프가 이 속도 아래로 내려가면 즉시 0.
+        #   저속에서 모터가 잉잉대며 찔끔거리는(데드밴드) 크롤 방지. 고속 감속은 부드럽게.
+        self.declare_parameter('stop_snap_speed_mmps', 150.0)
+        self._stop_snap = float(self.get_parameter('stop_snap_speed_mmps').value)
         if self._release_dist < self._stop_dist:
             self.get_logger().warn(
                 f'release_distance_m({self._release_dist}) < stop_distance_m({self._stop_dist}) '
@@ -97,6 +105,8 @@ class ObstacleReactionNode(Node):
             self._release_dist = self._stop_dist
 
         self._obstacle_stop = False
+        self._last_out_speed = 0.0   # 마지막 송출 속도(감속 기울기 제한 추적용)
+        self._last_out_time = None
         # 탐지 두절 상태. _last_det_time은 첫 /detections 수신 후부터 기록 —
         # 한 번도 수신 전에는 두절 정지를 걸지 않는다(인지 없는 SIL 런치가 굳는 것 방지).
         self._last_det_time = None
@@ -203,12 +213,46 @@ class ObstacleReactionNode(Node):
         return (self._last_det_time is not None
                 and now - self._last_det_time > self._det_timeout)
 
-    def _publish_stop(self, steering, label=None):
+    def _slew_speed(self, target, now, immediate):
+        """감속 기울기 제한: 속도 감소를 decel_limit(m/s²) 이내로. 가속은 즉시 통과."""
+        if immediate or self._decel_limit <= 0.0:
+            self._last_out_speed = target
+            self._last_out_time = now
+            return target
+        dt = (0.05 if self._last_out_time is None
+              else min(0.2, max(1e-3, now - self._last_out_time)))
+        self._last_out_time = now
+        if target < self._last_out_speed:          # 감속할 때만 기울기 제한
+            # cmd 속도 단위는 mm/s(규약), decel_limit은 m/s² → ×1000으로 환산.
+            target = max(target, self._last_out_speed - self._decel_limit * 1000.0 * dt)
+        self._last_out_speed = target
+        return target
+
+    def _emit_cmd(self, speed, steering, state, flag, stop_active, immediate=False):
+        """모든 출력의 단일 경로 — 속도에 감속 기울기 제한 적용 후 송출.
+
+        감속 중(속도>0)인데 STOP을 요청하면 state=AUTONOMOUS로 굴려 멈춘다.
+        STOP 상태는 sim/STM32가 속도 필드를 무시하고 즉시 0으로 만들어(=급정거)
+        기울기 제한이 무력화되기 때문. 속도가 ~0에 닿으면 STOP으로 전환.
+        """
+        spd = self._slew_speed(float(speed), time.monotonic(), immediate)
+        state = int(round(state))
+        # 정지 목표(target<snap; pure_pursuit 순항 최저=200mm/s라 사실상 STOP만 해당)인데
+        # 슬루 속도가 버즈존 아래면 즉시 0 — 저속 크롤(잉잉/찔끔) 제거.
+        if float(speed) < self._stop_snap and spd < self._stop_snap:
+            spd = 0.0
+        if spd > 10.0 and state == DRIVING_STATE_STOP:   # 10 mm/s↑ = 아직 굴러 멈추는 중
+            state = DRIVING_STATE_AUTONOMOUS
+        if spd <= 10.0:                                  # ~0 → 완전 정지
+            spd = 0.0
         out = Float32MultiArray()
-        out.data = [0.0, float(steering),
-                    float(DRIVING_STATE_STOP), float(CONTROL_FLAG_NORMAL)]
+        out.data = [spd, float(steering), float(state), float(flag)]
         self._cmd_pub.publish(out)
-        self._stop_active_pub.publish(Bool(data=True))
+        self._stop_active_pub.publish(Bool(data=bool(stop_active)))
+
+    def _publish_stop(self, steering, immediate=False):
+        self._emit_cmd(0.0, steering, DRIVING_STATE_STOP, CONTROL_FLAG_NORMAL,
+                       stop_active=True, immediate=immediate)
 
     def _lidar_fresh(self, now):
         return (self._last_lidar_time is not None
@@ -240,10 +284,11 @@ class ObstacleReactionNode(Node):
             if not self._lidar_fresh(now) or self._bubble_hit:
                 if self._bubble_hit:
                     self.get_logger().warn('MANEUVER BUBBLE: 전방 박스 점유 → 정지(기동 중단)')
-                self._publish_stop(msg.data[1])
+                # 비상 버블/측방 미확인 = 임박 위험 → 즉시 정지(기울기 제한 예외).
+                self._publish_stop(msg.data[1], immediate=True)
             else:
-                self._cmd_pub.publish(msg)
-                self._stop_active_pub.publish(Bool(data=False))
+                self._emit_cmd(msg.data[0], msg.data[1], msg.data[2],
+                               msg.data[3], stop_active=False)
             return
 
         # 인지 두절 fail-safe — 거리 게이트보다 우선. 인지 복귀 시 거리 로직이 다시 인계.
@@ -274,8 +319,8 @@ class ObstacleReactionNode(Node):
         if self._obstacle_stop:
             self._publish_stop(msg.data[1])
         else:
-            self._cmd_pub.publish(msg)
-            self._stop_active_pub.publish(Bool(data=False))
+            self._emit_cmd(msg.data[0], msg.data[1], msg.data[2],
+                           msg.data[3], stop_active=False)
 
 
 def main(args=None):

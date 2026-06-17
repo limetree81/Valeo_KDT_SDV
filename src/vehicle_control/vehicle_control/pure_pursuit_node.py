@@ -30,6 +30,7 @@ from rclpy.node import Node
 from geometry_msgs.msg import PoseStamped
 from nav_msgs.msg import Path
 from std_msgs.msg import Float32, Float32MultiArray, String
+from diagnostic_msgs.msg import DiagnosticStatus, KeyValue
 
 from vehicle_control import pure_pursuit as pp
 
@@ -162,6 +163,7 @@ class PurePursuitNode(Node):
         self.cmd_pub = self.create_publisher(Float32MultiArray, "/path_tracker/cmd_raw", 10)
         self.error_pub = self.create_publisher(Float32, "/path_error", 10)
         self.status_pub = self.create_publisher(String, "/maneuver/status", 10)
+        self.debug_pub = self.create_publisher(DiagnosticStatus, "/pure_pursuit/debug", 10)
         self.create_subscription(Path, "/reference_path", self._on_path, 10)
         self.create_subscription(PoseStamped, self.ego_pose_topic, self._on_ego, 10)
         self.create_subscription(String, "/behavior_state", self._on_behavior, 10)
@@ -287,6 +289,13 @@ class PurePursuitNode(Node):
             self._cte_integral = 0.0
             self._cte_prev = None
             self._publish_cmd(0.0, 0.0, DRIVING_STATE_STOP)
+            self._publish_debug({
+                "reason": "goal_reached",
+                "cte_m": cte,
+                "remaining_m": 0.0,
+                "goal_radius_m": self.goal_radius,
+                "maneuver_phase": self._mnv_phase,
+            })
             return
 
         proj = pp.project_ego(self.path, ex, ey)
@@ -302,6 +311,8 @@ class PurePursuitNode(Node):
         target, _ = pp.find_lookahead_point(self.path, proj["arclen"], ld)
         kappa, _ = pp.pursuit_curvature(ex, ey, eyaw, target[0], target[1], ld)
         delta = pp.steering_angle(kappa, self.wheelbase_m)
+        pp_delta = delta
+        pid_trim = 0.0
 
         # PID residual trim (report: PID는 잔차 보정에만). cte left+, steer left+
         # -> trim opposes cte. Gains default 0 = pure PP (검증 동작 유지).
@@ -313,14 +324,31 @@ class PurePursuitNode(Node):
                 self._cte_integral = max(-cap, min(cap, self._cte_integral))
             d_cte = 0.0 if self._cte_prev is None else (cte - self._cte_prev) / dt
             self._cte_prev = cte
-            delta -= (self.cte_kp * cte + self.cte_ki * self._cte_integral
-                      + self.cte_kd * d_cte)
+            pid_trim = (self.cte_kp * cte + self.cte_ki * self._cte_integral
+                        + self.cte_kd * d_cte)
+            delta -= pid_trim
 
+        lane_trim = 0.0
         if self.use_lane_correction and self.lane_dev is not None:
-            delta += self.lane_correction_gain * self.lane_dev
+            lane_trim = self.lane_correction_gain * self.lane_dev
+            delta += lane_trim
 
         delta = pp.clamp_steer(delta, self.max_steer_rad)
         self._publish_cmd(v_cmd, math.degrees(delta), DRIVING_STATE_AUTONOMOUS)
+        self._publish_debug({
+            "reason": "path_tracking",
+            "cte_m": cte,
+            "remaining_m": remaining,
+            "proj_s_m": proj["arclen"],
+            "lookahead_m": ld,
+            "target_x_m": target[0],
+            "target_y_m": target[1],
+            "pp_steer_deg": math.degrees(pp_delta),
+            "pid_trim_deg": math.degrees(pid_trim),
+            "lane_trim_deg": math.degrees(lane_trim),
+            "final_steer_deg": math.degrees(delta),
+            "maneuver_phase": self._mnv_phase,
+        })
 
     def _publish_cmd(self, speed_mps, steering_deg, driving_state):
         msg = Float32MultiArray()
@@ -328,6 +356,20 @@ class PurePursuitNode(Node):
         msg.data = [float(speed_mps * 1000.0), float(steering_deg),
                     float(driving_state), float(CONTROL_FLAG_NORMAL)]
         self.cmd_pub.publish(msg)
+
+    def _publish_debug(self, values):
+        msg = DiagnosticStatus()
+        msg.name = "pure_pursuit"
+        msg.hardware_id = "vehicle_control"
+        msg.level = DiagnosticStatus.OK
+        msg.message = str(values.get("reason", "tracking"))
+        for key, value in values.items():
+            if isinstance(value, float):
+                text = f"{value:.4f}"
+            else:
+                text = str(value)
+            msg.values.append(KeyValue(key=str(key), value=text))
+        self.debug_pub.publish(msg)
 
 
 def main(args=None):

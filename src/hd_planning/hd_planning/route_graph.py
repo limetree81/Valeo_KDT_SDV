@@ -73,10 +73,16 @@ def build_directed_graph(topology, lane_adjacency=None):
         by_fromnode.setdefault(fn, []).append(lid)
     adj = {}
     for lid, (fn, tn) in topology.items():
-        nbrs = set(m for m in by_fromnode.get(tn, ()) if m != lid)
+        through = set(m for m in by_fromnode.get(tn, ()) if m != lid)
+        # Each edge is (neighbour, is_lane_change). Through edges (node-continuous,
+        # incl. turns at junctions) are not lane changes; only sideways moves to an
+        # adjacent parallel lane are, so a penalty can discourage gratuitous ones.
+        edges = [(m, False) for m in through]
         if lane_adjacency:
-            nbrs.update(n for n in lane_adjacency.get(lid, ()) if n in topology)
-        adj[lid] = list(nbrs)
+            for n in lane_adjacency.get(lid, ()):
+                if n in topology and n not in through and n != lid:
+                    edges.append((n, True))
+        adj[lid] = edges
     return adj
 
 
@@ -94,15 +100,18 @@ def nearest_link(links, pt):
     return best_id
 
 
-def route_link_ids(links, ego_xy, goal_xy, eps=1.0, topology=None, lane_adjacency=None):
+def route_link_ids(links, ego_xy, goal_xy, eps=1.0, topology=None,
+                   lane_adjacency=None, lane_penalty=0.0):
     """Ordered link ids from the link nearest ``ego`` to the link nearest ``goal``.
 
     Dijkstra over the link graph, edge weight = the entered link's length. When
     ``topology`` (``{id: (fromnode, tonode)}``) is given the graph is DIRECTED
     (one-way headings respected), with ``lane_adjacency`` adding lane-change edges;
-    otherwise it falls back to the geometry-only UNDIRECTED graph. Raises
-    ``ValueError`` if ``goal``'s link is unreachable from ``ego``'s link
-    (disconnected, or no legal directed path).
+    otherwise it falls back to the geometry-only UNDIRECTED graph. ``lane_penalty``
+    (metres) is added to each lane-change edge so the route prefers staying in lane
+    when a through path of similar length exists (turns at junctions are through
+    edges and are never penalised). Raises ``ValueError`` if ``goal``'s link is
+    unreachable from ``ego``'s link (disconnected, or no legal directed path).
     """
     start = nearest_link(links, ego_xy)
     goal = nearest_link(links, goal_xy)
@@ -112,7 +121,9 @@ def route_link_ids(links, ego_xy, goal_xy, eps=1.0, topology=None, lane_adjacenc
     if topology is not None:
         adj = build_directed_graph(topology, lane_adjacency)
     else:
-        adj, _ = build_link_graph(links, eps)
+        # Undirected fallback: normalise to the (neighbour, is_lane_change) shape.
+        und, _ = build_link_graph(links, eps)
+        adj = {lid: [(m, False) for m in nbrs] for lid, nbrs in und.items()}
     lengths = {lid: geom.polyline_length(pts) for lid, pts in links.items()}
 
     # cost[lid] = shortest distance to *finish traversing* lid from start.
@@ -125,8 +136,8 @@ def route_link_ids(links, ego_xy, goal_xy, eps=1.0, topology=None, lane_adjacenc
             continue
         if lid == goal:
             break
-        for nxt in adj.get(lid, ()):  # entering nxt costs its length
-            nd = d + lengths.get(nxt, 0.0)
+        for nxt, is_lane in adj.get(lid, ()):  # entering nxt costs its length
+            nd = d + lengths.get(nxt, 0.0) + (lane_penalty if is_lane else 0.0)
             if nd < dist.get(nxt, float("inf")):
                 dist[nxt] = nd
                 prev[nxt] = lid

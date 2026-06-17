@@ -26,7 +26,7 @@ import datetime
 import os
 
 from launch import LaunchDescription
-from launch.actions import DeclareLaunchArgument, OpaqueFunction
+from launch.actions import DeclareLaunchArgument, ExecuteProcess, OpaqueFunction
 from launch.substitutions import LaunchConfiguration
 from launch_ros.actions import Node
 from launch_ros.substitutions import FindPackageShare
@@ -76,6 +76,15 @@ def _setup(context, *args, **kwargs):
             "max_horizontal_covariance_m2": float(s["gps_max_horizontal_covariance_m2"]),
             "max_vertical_covariance_m2": float(s["gps_max_vertical_covariance_m2"]),
             "max_datum_distance_m": float(s["gps_max_datum_distance_m"]),
+        }]))
+    # 지자기 나침반(QMC5883L I2C) -> /imu/mag (절대 yaw). EKF global imu1로 융합.
+    nodes.append(Node(
+        package="valeo_odom_bridge", executable="compass_node",
+        name="compass_node", output="log", parameters=[{
+            "x_offset": float(s.get("compass_x_offset", 149.5)),
+            "y_offset": float(s.get("compass_y_offset", -252.5)),
+            "declination_deg": float(s["magnetic_declination_deg"]),
+            "frame_id": "imu_link",
         }]))
 
     # ----- in-vehicle CAN: odom/imu RX + 0x010 command TX -----------------
@@ -139,14 +148,22 @@ def _setup(context, *args, **kwargs):
 
     # ----- planning (HD gate) ---------------------------------------------
     if s.get("hd_map_enabled", True):
+        hd_params = {
+            "map_path": expand(s["map_path"]),
+            "map_offset_xy": [float(v) for v in s["map_offset_xy"]],
+            "dynamic_routing": bool(s.get("dynamic_routing", False)),
+            "lane_change_penalty_m": float(s.get("lane_change_penalty_m", 8.0)),
+            "goal_radius": float(s["goal_radius_m"]),
+        }
+        # Only pass route_link_ids when non-empty: an empty list has no inferable
+        # element type and crashes ros2 launch param conversion. Empty -> the node
+        # keeps its dynamic-typed [] default and uses dynamic routing.
+        rids = [int(v) for v in s["route_link_ids"]]
+        if rids:
+            hd_params["route_link_ids"] = rids
         nodes.append(Node(
             package="hd_planning", executable="hd_path_node", name="hd_path_node",
-            output="screen", parameters=[{
-                "map_path": expand(s["map_path"]),
-                "map_offset_xy": [float(v) for v in s["map_offset_xy"]],
-                "route_link_ids": [int(v) for v in s["route_link_ids"]],
-                "goal_radius": float(s["goal_radius_m"]),
-            }]))
+            output="screen", parameters=[hd_params]))
         nodes.append(Node(
             package="hd_planning", executable="hd_map_viz", name="hd_map_viz_node",
             output="log", parameters=[{
@@ -189,6 +206,7 @@ def _setup(context, *args, **kwargs):
             "detection_timeout_s": float(s["obstacle_detection_timeout_s"]),
             "corridor_half_width_m": float(s["obstacle_corridor_half_width_m"]),
             "lidar_timeout_s": float(s["obstacle_lidar_timeout_s"]),
+            "decel_limit_mps2": float(s.get("obstacle_decel_limit_mps2", 1.0)),
             "maneuver_side": s["maneuver_side"],
             "maneuver_nudge_offset_m": float(s["maneuver_nudge_offset_m"]),
             "maneuver_overtake_offset_m": float(s["maneuver_overtake_offset_m"]),
@@ -198,6 +216,9 @@ def _setup(context, *args, **kwargs):
             "maneuver_bubble_half_m": float(s["maneuver_bubble_half_m"]),
             "maneuver_min_trigger_dist_m": float(s["maneuver_min_trigger_dist_m"]),
         }]))
+    nodes.append(Node(
+        package="valeo_system", executable="control_debug_node",
+        name="control_debug_node", output="log"))
 
     # ----- safety ---------------------------------------------------------
     nodes.append(Node(
@@ -270,6 +291,26 @@ def _setup(context, *args, **kwargs):
             "period_s": float(s["kpi_log_period_s"]),
             "run_stamp": stamp,
         }]))
+
+    # rosbag2 전체 녹화 (-a). 출력 디렉터리는 타임스탬프로 매번 새로 생성.
+    if s.get("rosbag_record", False):
+        bag_dir = os.path.join(os.path.expanduser(s["kpi_log_dir"]),
+                               "rosbag_%s" % stamp)
+        exclude_topics = (
+            r"^/(image_raw|scan|occupancy_grid|lidar_obstacle_markers|"
+            r"hd_map_markers|ego_marker|debug|control_debug|"
+            r"pure_pursuit/debug|control_debug_text|jetson/network|"
+            r"jetson/hardware)$"
+        )
+        nodes.append(ExecuteProcess(
+            cmd=["ros2", "bag", "record", "-a", "-x", exclude_topics, "-o", bag_dir],
+            name="rosbag_record", output="screen"))
+
+    # debug_udp_bridge: /debug -> UDP 45103 -> UI (tools/ 스크립트 직접 실행).
+    if s.get("rosbag_record_debug_bridge", False):
+        bridge = os.path.expanduser("~/ros2_ws/tools/debug_udp_bridge.py")
+        nodes.append(ExecuteProcess(
+            cmd=["python3", bridge], name="debug_udp_bridge", output="log"))
 
     return nodes
 

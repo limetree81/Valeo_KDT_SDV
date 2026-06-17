@@ -67,6 +67,11 @@ class CanBridgeNode(Node):
         self.declare_parameter("wheel_track_m", 0.58)
         self.declare_parameter("command_period_ms", 20)
         self.declare_parameter("command_timeout_ms", 200)
+        self.declare_parameter("prefer_gps_heading", True)
+        self.declare_parameter("gps_heading_topic", "/gps/heading")
+        self.declare_parameter("gps_heading_timeout_ms", 500)
+        self.declare_parameter("gps_heading_speed_threshold_mps", 0.5)
+        self.declare_parameter("gps_heading_max_accuracy_deg", 15.0)
 
         self.can_channel = self.get_parameter("can_channel").value
         self.can_bitrate = int(self.get_parameter("can_bitrate").value)
@@ -84,10 +89,22 @@ class CanBridgeNode(Node):
             self.left_count_per_wheel_rev,
             self.right_count_per_wheel_rev,
         ) * 0.25
+        self.prefer_gps_heading = bool(self.get_parameter("prefer_gps_heading").value)
+        self.gps_heading_topic = str(self.get_parameter("gps_heading_topic").value)
+        self.gps_heading_timeout_s = max(
+            0.0, float(self.get_parameter("gps_heading_timeout_ms").value) / 1000.0
+        )
+        self.gps_heading_speed_threshold_mps = max(
+            0.0, float(self.get_parameter("gps_heading_speed_threshold_mps").value)
+        )
+        self.gps_heading_max_accuracy_rad = math.radians(max(
+            0.0, float(self.get_parameter("gps_heading_max_accuracy_deg").value)
+        ))
 
         self.odom_pub = self.create_publisher(Odometry, "/wheel/odom", 10)
         self.imu_pub = self.create_publisher(Imu, "/imu/data", 10)
         self.create_subscription(Float32MultiArray, "/path_tracker/cmd", self.cmd_callback, 10)
+        self.create_subscription(Float32MultiArray, self.gps_heading_topic, self.gps_heading_callback, 10)
 
         self.bus = None
         self.reader_thread: Optional[threading.Thread] = None
@@ -103,6 +120,12 @@ class CanBridgeNode(Node):
         self.imu_yaw_offset: Optional[float] = None
         self.latest_imu_yaw: Optional[float] = None
         self.latest_gyro_z = 0.0
+        self.latest_fused_yaw: Optional[float] = None
+        self.imu_to_map_yaw_offset: Optional[float] = None
+        self.latest_gps_heading: Optional[float] = None
+        self.latest_gps_speed_mps = 0.0
+        self.latest_gps_heading_acc_rad = math.inf
+        self.latest_gps_heading_stamp = None
         self.alive_counter = 0
 
         # 0x010 holdover transmit: resend the latest command at a fixed period so
@@ -175,7 +198,12 @@ class CanBridgeNode(Node):
             self.prev_odom_time = now
             self.x = 0.0
             self.y = 0.0
-            self.yaw = self.latest_imu_yaw if self.latest_imu_yaw is not None else 0.0
+            if self.latest_fused_yaw is not None:
+                self.yaw = self.latest_fused_yaw
+            elif self.latest_imu_yaw is not None:
+                self.yaw = self.latest_imu_yaw
+            else:
+                self.yaw = 0.0
             self.get_logger().warning("Encoder count jump/reset detected; wheel odom pose reset")
             self.publish_odom(now, 0.0, 0.0)
             return
@@ -223,6 +251,51 @@ class CanBridgeNode(Node):
 
         self.odom_pub.publish(msg)
 
+    def gps_heading_callback(self, msg: Float32MultiArray):
+        data = list(msg.data)
+        if len(data) < 4:
+            self.get_logger().warning("/gps/heading requires [yaw_rad, speed_mps, heading_acc_rad, valid]")
+            return
+
+        valid = float(data[3]) > 0.5
+        if not valid:
+            return
+
+        self.latest_gps_heading = normalize_angle(float(data[0]))
+        self.latest_gps_speed_mps = max(0.0, float(data[1]))
+        self.latest_gps_heading_acc_rad = abs(float(data[2]))
+        self.latest_gps_heading_stamp = self.get_clock().now()
+
+    def gps_heading_is_fresh(self, now) -> bool:
+        if not self.prefer_gps_heading:
+            return False
+        if self.latest_gps_heading is None or self.latest_gps_heading_stamp is None:
+            return False
+
+        age_s = (now - self.latest_gps_heading_stamp).nanoseconds * 1e-9
+        if age_s > self.gps_heading_timeout_s:
+            return False
+        if self.latest_gps_speed_mps < self.gps_heading_speed_threshold_mps:
+            return False
+        if self.latest_gps_heading_acc_rad > self.gps_heading_max_accuracy_rad:
+            return False
+        return True
+
+    def select_heading_yaw(self, now, imu_relative_yaw: float) -> float:
+        if self.gps_heading_is_fresh(now):
+            gps_yaw = self.latest_gps_heading
+            self.imu_to_map_yaw_offset = normalize_angle(gps_yaw - imu_relative_yaw)
+            self.latest_fused_yaw = gps_yaw
+            return gps_yaw
+
+        if self.prefer_gps_heading and self.imu_to_map_yaw_offset is not None:
+            fused_yaw = normalize_angle(imu_relative_yaw + self.imu_to_map_yaw_offset)
+            self.latest_fused_yaw = fused_yaw
+            return fused_yaw
+
+        self.latest_fused_yaw = imu_relative_yaw
+        return imu_relative_yaw
+
     def handle_imu(self, data: bytes):
         yaw_x100, gyro_z_x100, roll_x100, pitch_x100 = struct.unpack_from("<hhhh", data, 0)
 
@@ -241,11 +314,12 @@ class CanBridgeNode(Node):
         self.latest_gyro_z = gyro_z
 
         now = self.get_clock().now()
+        selected_yaw = self.select_heading_yaw(now, relative_yaw)
         msg = Imu()
         msg.header.stamp = now.to_msg()
         msg.header.frame_id = self.imu_frame_id
 
-        qx, qy, qz, qw = rpy_to_quaternion(roll, pitch, relative_yaw)
+        qx, qy, qz, qw = rpy_to_quaternion(roll, pitch, selected_yaw)
         msg.orientation.x = qx
         msg.orientation.y = qy
         msg.orientation.z = qz
