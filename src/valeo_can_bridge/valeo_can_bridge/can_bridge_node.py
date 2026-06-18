@@ -7,7 +7,7 @@ import rclpy
 from rclpy.node import Node
 from nav_msgs.msg import Odometry
 from sensor_msgs.msg import Imu
-from std_msgs.msg import Float32MultiArray
+from std_msgs.msg import Bool, Float32MultiArray
 
 try:
     import can
@@ -66,7 +66,7 @@ class CanBridgeNode(Node):
         self.declare_parameter("right_count_per_wheel_rev", 752.0)
         self.declare_parameter("wheel_track_m", 0.58)
         self.declare_parameter("command_period_ms", 20)
-        self.declare_parameter("command_timeout_ms", 200)
+        self.declare_parameter("command_timeout_ms", 1500)
         self.declare_parameter("prefer_gps_heading", True)
         self.declare_parameter("gps_heading_topic", "/gps/heading")
         self.declare_parameter("gps_heading_timeout_ms", 500)
@@ -105,6 +105,7 @@ class CanBridgeNode(Node):
         self.imu_pub = self.create_publisher(Imu, "/imu/data", 10)
         self.create_subscription(Float32MultiArray, "/path_tracker/cmd", self.cmd_callback, 10)
         self.create_subscription(Float32MultiArray, self.gps_heading_topic, self.gps_heading_callback, 10)
+        self.create_subscription(Bool, "/ui/estop_request", self.estop_callback, 10)
 
         self.bus = None
         self.reader_thread: Optional[threading.Thread] = None
@@ -136,6 +137,7 @@ class CanBridgeNode(Node):
         self.command_timeout_s = max(0.0, int(self.get_parameter("command_timeout_ms").value) / 1000.0)
         self._last_cmd = None
         self._last_cmd_time = None
+        self._estop_latched = False
 
         self.open_can()
         self.create_timer(self.command_period_s, self.tx_timer_callback)
@@ -349,8 +351,23 @@ class CanBridgeNode(Node):
         )
         self._last_cmd_time = self.get_clock().now()
 
+    def estop_callback(self, msg: Bool):
+        requested = bool(msg.data)
+        if requested and not self._estop_latched:
+            self.get_logger().error("UI E-Stop latched; 0x010 will hold Control_Flag=E_Stop")
+        elif not requested and self._estop_latched:
+            self.get_logger().warn("UI E-Stop latch cleared by re-arm request")
+        self._estop_latched = requested
+
     def tx_timer_callback(self):
-        if self.bus is None or self._last_cmd is None:
+        if self.bus is None:
+            return
+
+        if self._estop_latched:
+            self.send_control(0, 0, 4, 255)
+            return
+
+        if self._last_cmd is None:
             return
 
         age_s = (self.get_clock().now() - self._last_cmd_time).nanoseconds * 1e-9
@@ -358,8 +375,10 @@ class CanBridgeNode(Node):
 
         if age_s > self.command_timeout_s:
             # Upstream went stale: stop holding over the live command and send a
-            # speed-0 stop instead (do not repeat the last live command forever).
+            # centered stop instead (do not repeat the last live command forever).
             speed_mmps = 0
+            steering_x100 = 0
+            driving_state = 4
 
         self.send_control(speed_mmps, steering_x100, driving_state, control_flag)
 

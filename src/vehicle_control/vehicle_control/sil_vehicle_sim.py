@@ -14,7 +14,8 @@ into it. On hardware, /ego_pose comes from the ekf (금경훈), not this node.
 Command contract matches pure_pursuit_node / can_bridge_node:
   /path_tracker/cmd = std_msgs/Float32MultiArray
     [0] speed   mm/s   -> v = data[0]/1000  (m/s)
-    [1] steering deg    -> delta = radians(data[1])   (data[1] is DEGREES)
+    [1] steering deg    -> vehicle command convention: negative = left,
+                           positive = right
     [2] Driving_State_Cmd (4 == Stop -> v forced to 0)
     [3] Control_Flag (unused here)
 """
@@ -92,7 +93,9 @@ class SilVehicleSim(Node):
         if len(data) < 4:
             return
         self.v_cmd = data[0] / 1000.0          # mm/s -> m/s
-        self.delta_cmd = math.radians(data[1])  # data[1] is DEGREES (contract)
+        # Vehicle/CAN command convention is negative=left. The bicycle model uses
+        # positive=left, so invert at the command boundary.
+        self.delta_cmd = -math.radians(data[1])
         self.stop = int(round(data[2])) == DRIVING_STATE_STOP
 
     def _step(self):

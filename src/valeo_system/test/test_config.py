@@ -95,6 +95,6 @@ def test_listy_values_have_right_shape():
     c = _shared(COMMON)
     assert len(c["map_offset_xy"]) == 2
     assert len(c["initial_pose_xy_yaw"]) == 3
-    assert len(c["route_link_ids"]) >= 1
+    assert len(c["route_link_ids"]) >= 1 or c["dynamic_routing"] is True
     assert c["estop_sender"] in ("ui_command", "can_bridge")
     assert c["ekf_mode"] in ("dual", "local_only")

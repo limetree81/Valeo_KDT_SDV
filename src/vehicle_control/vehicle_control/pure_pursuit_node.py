@@ -11,7 +11,8 @@ invented:
 
   data = [speed_mmps, steering_deg, driving_state, control_flag]
     [0] target speed   in mm/s     (can_bridge rounds to int16 Target_Speed_mmps)
-    [1] steering angle in DEGREES   (can_bridge multiplies by 100 -> 0.01 deg)
+    [1] steering command in DEGREES (vehicle/CAN convention: negative = left,
+        positive = right; can_bridge multiplies by 100 -> 0.01 deg)
     [2] Driving_State_Cmd  (DBC VAL_: 0 Idle, 2 Autonomous, 4 Stop, ...)
     [3] Control_Flag       (DBC VAL_: 0 Normal, 1 Encoder_Reset, 255 E_Stop)
 
@@ -22,6 +23,7 @@ linear decel ramp; lateral residual = optional PID trim on cte (default 0 =
 pure PP). Geometry is in pure_pursuit.py and is unit-tested without ROS.
 """
 
+import bisect
 import math
 
 import rclpy
@@ -29,7 +31,7 @@ from rclpy.node import Node
 
 from geometry_msgs.msg import PoseStamped
 from nav_msgs.msg import Path
-from std_msgs.msg import Float32, Float32MultiArray, String
+from std_msgs.msg import Bool, Float32, Float32MultiArray, String
 from diagnostic_msgs.msg import DiagnosticStatus, KeyValue
 
 from vehicle_control import pure_pursuit as pp
@@ -46,6 +48,96 @@ def yaw_from_quat(q):
     siny = 2.0 * (q.w * q.z + q.x * q.y)
     cosy = 1.0 - 2.0 * (q.y * q.y + q.z * q.z)
     return math.atan2(siny, cosy)
+
+
+def command_steer_deg(delta_rad):
+    """Convert internal bicycle steering (+left) to vehicle command (-left)."""
+    return -math.degrees(delta_rad)
+
+
+def project_ego_cached(path, arclen, ex, ey):
+    """Nearest projection using a precomputed cumulative arclen list."""
+    if not path:
+        raise ValueError("empty path")
+    if len(path) == 1:
+        return {"point": tuple(path[0]), "seg": 0, "t": 0.0, "arclen": 0.0,
+                "dist": math.hypot(path[0][0] - ex, path[0][1] - ey),
+                "cross_track": 0.0}
+    best = None
+    for i in range(len(path) - 1):
+        ax, ay = path[i]
+        bx, by = path[i + 1]
+        dx, dy = bx - ax, by - ay
+        seg2 = dx * dx + dy * dy
+        if seg2 == 0.0:
+            t = 0.0
+        else:
+            t = ((ex - ax) * dx + (ey - ay) * dy) / seg2
+            t = max(0.0, min(1.0, t))
+        cx, cy = ax + t * dx, ay + t * dy
+        d = math.hypot(ex - cx, ey - cy)
+        if best is None or d < best["dist"]:
+            seglen = math.sqrt(seg2)
+            if seglen > 0.0:
+                tx, ty = dx / seglen, dy / seglen
+            else:
+                tx, ty = 1.0, 0.0
+            cross = tx * (ey - cy) - ty * (ex - cx)
+            best = {"point": (cx, cy), "seg": i, "t": t,
+                    "arclen": arclen[i] + t * seglen,
+                    "dist": d, "cross_track": cross}
+    return best
+
+
+def point_at_arclen_cached(path, arclen, station):
+    """Polyline point at station using precomputed cumulative arclen."""
+    if len(path) == 1:
+        return tuple(path[0])
+    if station <= 0.0:
+        return tuple(path[0])
+    if station >= arclen[-1]:
+        return tuple(path[-1])
+    i = max(0, bisect.bisect_right(arclen, station) - 1)
+    i = min(i, len(path) - 2)
+    seg = arclen[i + 1] - arclen[i]
+    t = 0.0 if seg == 0.0 else (station - arclen[i]) / seg
+    ax, ay = path[i]
+    bx, by = path[i + 1]
+    return (ax + t * (bx - ax), ay + t * (by - ay))
+
+
+def target_in_body(ex, ey, eyaw, target):
+    dx = target[0] - ex
+    dy = target[1] - ey
+    local_x = math.cos(eyaw) * dx + math.sin(eyaw) * dy
+    local_y = -math.sin(eyaw) * dx + math.cos(eyaw) * dy
+    return local_x, local_y, math.hypot(dx, dy)
+
+
+def select_forward_target(path, arclen, start_station, ld, ex, ey, eyaw):
+    """Pick a lookahead point that is in front of the vehicle when possible."""
+    total = arclen[-1]
+    station = min(total, start_station + ld)
+    target = point_at_arclen_cached(path, arclen, station)
+    local_x, local_y, dist = target_in_body(ex, ey, eyaw, target)
+    if local_x > 0.05 or station >= total:
+        return target, station, local_x, local_y, dist, False
+
+    step = max(0.1, min(0.25, ld * 0.25))
+    scan = station + step
+    best = (target, station, local_x, local_y, dist)
+    while scan <= total + 1e-9:
+        candidate_station = min(scan, total)
+        candidate = point_at_arclen_cached(path, arclen, candidate_station)
+        cx, cy, cd = target_in_body(ex, ey, eyaw, candidate)
+        if cx > 0.05:
+            return candidate, candidate_station, cx, cy, cd, True
+        if cx > best[2]:
+            best = (candidate, candidate_station, cx, cy, cd)
+        if candidate_station >= total:
+            break
+        scan += step
+    return best[0], best[1], best[2], best[3], best[4], False
 
 
 class PurePursuitNode(Node):
@@ -122,6 +214,7 @@ class PurePursuitNode(Node):
         self.declare_parameter("use_lane_correction", False)
         self.declare_parameter("lane_center_deviation_topic", "/lane/center_deviation")
         self.declare_parameter("lane_correction_gain", 0.0)  # rad per m; 0 = inert until tuned
+        self.declare_parameter("lane_dev_timeout_s", 0.5)
 
         self.lookahead_gain = float(self.get_parameter("lookahead_gain").value)
         self.lookahead_offset = float(self.get_parameter("lookahead_offset").value)
@@ -141,6 +234,7 @@ class PurePursuitNode(Node):
         self.ego_pose_topic = self.get_parameter("ego_pose_topic").value
         self.use_lane_correction = bool(self.get_parameter("use_lane_correction").value)
         self.lane_correction_gain = float(self.get_parameter("lane_correction_gain").value)
+        self.lane_dev_timeout_s = float(self.get_parameter("lane_dev_timeout_s").value)
         self.maneuver_side = str(self.get_parameter("maneuver_side").value)
         self.maneuver_nudge_offset_m = float(self.get_parameter("maneuver_nudge_offset_m").value)
         self.maneuver_overtake_offset_m = float(self.get_parameter("maneuver_overtake_offset_m").value)
@@ -149,9 +243,16 @@ class PurePursuitNode(Node):
 
         # --- runtime state ---
         self.path = None     # ACTIVE path (기동 중엔 오프셋 경로), list of (x, y)
+        self._path_s = None  # ACTIVE path cumulative arclen cache
         self._base_path = None  # /reference_path 원본 (기동 복귀 기준)
+        self._base_path_s = None
+        self._pending_base_path = None  # 기동 중 들어온 moving-window /reference_path
+        self._pending_base_path_s = None
         self.ego = None      # (x, y, yaw)
+        self.goal = None     # (x, y), explicit /goal_pose if provided
+        self._goal_cancelled = False  # /goal_cancel latch: command STOP until a new goal
         self.lane_dev = None  # metres, signed (only if correction enabled)
+        self._last_lane_time = None
         self._cte_integral = 0.0  # m*s (PID residual)
         self._cte_prev = None     # m, for the derivative term
         self._behavior = None       # /behavior_state 최신값
@@ -166,6 +267,8 @@ class PurePursuitNode(Node):
         self.debug_pub = self.create_publisher(DiagnosticStatus, "/pure_pursuit/debug", 10)
         self.create_subscription(Path, "/reference_path", self._on_path, 10)
         self.create_subscription(PoseStamped, self.ego_pose_topic, self._on_ego, 10)
+        self.create_subscription(PoseStamped, "/goal_pose", self._on_goal, 10)
+        self.create_subscription(Bool, "/goal_cancel", self._on_goal_cancel, 10)
         self.create_subscription(String, "/behavior_state", self._on_behavior, 10)
         self.create_subscription(Float32, "/obstacle_distance", self._on_obstacle_distance, 10)
         if self.use_lane_correction:
@@ -187,18 +290,64 @@ class PurePursuitNode(Node):
         pts = [(p.pose.position.x, p.pose.position.y) for p in msg.poses]
         if pts == self._base_path:
             return  # hd_path 주기 재발행(동일 경로) — 활성(기동 포함) 경로 유지
+        if self._maneuver_path_locked():
+            self._pending_base_path = pts
+            self._pending_base_path_s = pp.cumulative_arclen(pts)
+            return
+        self._accept_base_path(pts, reset_maneuver=True)
+
+    def _accept_base_path(self, pts, reset_maneuver):
         self._base_path = pts
-        self._maneuver_reset()
-        self.path = pts
+        self._base_path_s = pp.cumulative_arclen(pts)
+        if reset_maneuver:
+            self._maneuver_reset()
+        self._set_active_path(pts)
         self._cte_integral = 0.0  # 새 경로 = 새 잔차 기준 (적분 이월 방지)
         self._cte_prev = None
+
+    def _maneuver_path_locked(self):
+        return (
+            self._mnv is not None
+            or self._mnv_phase in ("PASS", "RETURN")
+            or self._behavior in ("NUDGE", "OVERTAKE", "RESUME")
+        )
+
+    def _consume_pending_path(self):
+        if self._pending_base_path is None:
+            return
+        pts = self._pending_base_path
+        self._pending_base_path = None
+        self._pending_base_path_s = None
+        self._accept_base_path(pts, reset_maneuver=False)
 
     def _on_ego(self, msg):
         yaw = yaw_from_quat(msg.pose.orientation)
         self.ego = (msg.pose.position.x, msg.pose.position.y, yaw)
 
+    def _on_goal(self, msg):
+        self.goal = (msg.pose.position.x, msg.pose.position.y)
+        self._goal_cancelled = False  # new valid goal re-arms tracking
+
+    def _on_goal_cancel(self, msg):
+        # UI "Clear Goal" (ui_command_node, 0x201 Goal_Valid_Flag=0). Latch a STOP
+        # and drop the active goal/path so a stale /reference_path can't keep us
+        # rolling; cleared when a new /goal_pose arrives. Extends the existing
+        # goal_reached -> STOP longitudinal behaviour (not a safety-gate stop).
+        if not bool(msg.data):
+            return
+        self._goal_cancelled = True
+        self.goal = None
+        self._maneuver_reset()
+        self._set_active_path(None)
+        self._base_path = None  # so a re-published path re-arms after a new goal
+        self._base_path_s = None
+        self._pending_base_path = None
+        self._pending_base_path_s = None
+        self.get_logger().info("goal cancelled -> STOP until a new /goal_pose")
+
     def _on_lane(self, msg):
         self.lane_dev = float(msg.data)
+        self._last_lane_time = self.get_clock().now()
 
     def _on_behavior(self, msg):
         self._behavior = msg.data
@@ -211,10 +360,14 @@ class PurePursuitNode(Node):
         self._mnv = None
         self._mnv_phase = "IDLE"
 
+    def _set_active_path(self, path):
+        self.path = path
+        self._path_s = pp.cumulative_arclen(path) if path is not None else None
+
     def _maneuver_start(self, kind):
         """기준 경로에 측방 오프셋 프로파일을 입혀 활성 경로로 교체."""
         ex, ey, _ = self.ego
-        proj = pp.project_ego(self._base_path, ex, ey)
+        proj = project_ego_cached(self._base_path, self._base_path_s, ex, ey)
         s0 = proj["arclen"]
         d = (self.maneuver_nudge_offset_m if kind == "NUDGE"
              else self.maneuver_overtake_offset_m)
@@ -227,10 +380,10 @@ class PurePursuitNode(Node):
         ramp_in = self.maneuver_ramp_m
         hold_end = max(s0 + self._obstacle_dist + self.maneuver_clear_after_m,
                        s0 + ramp_out)
-        self.path = pp.offset_path(
+        self._set_active_path(pp.offset_path(
             self._base_path,
             lambda s: pp.maneuver_offset_profile(s, s0, ramp_out, hold_end,
-                                                 ramp_in, d))
+                                                 ramp_in, d)))
         self._mnv = {"kind": kind, "hold_end": hold_end, "end": hold_end + ramp_in}
         self._mnv_phase = "PASS"
         self._cte_integral = 0.0
@@ -249,7 +402,7 @@ class PurePursuitNode(Node):
             return
         # 활성 기동: 원본 경로 기준 진행도로 위상 판단
         ex, ey, _ = self.ego
-        s = pp.project_ego(self._base_path, ex, ey)["arclen"]
+        s = project_ego_cached(self._base_path, self._base_path_s, ex, ey)["arclen"]
         if s >= self._mnv["end"]:
             self._mnv_phase = "DONE"
         elif s >= self._mnv["hold_end"]:
@@ -259,18 +412,23 @@ class PurePursuitNode(Node):
         # FSM이 기동을 중단시킴(버블 정지 등) 또는 완료 후 LANE_FOLLOW 복귀
         if beh not in ("NUDGE", "OVERTAKE", "RESUME"):
             done = self._mnv_phase == "DONE"
-            self.path = self._base_path
+            self._set_active_path(self._base_path)
             self._maneuver_reset()
             self._cte_integral = 0.0
             self._cte_prev = None
+            self._consume_pending_path()
             if not done:
                 self.get_logger().warn(f"MANEUVER aborted (behavior={beh}) → 원경로 복귀")
 
     # ----- main loop -----
     def _tick(self):
+        if self._goal_cancelled:
+            # UI cleared the goal: hold a stop until a new /goal_pose arrives.
+            self._publish_cmd(0.0, 0.0, DRIVING_STATE_STOP)
+            return
         if self.ego is None:
             return  # no ego pose yet -> do nothing
-        if self.path is None or len(self.path) < 2:
+        if self.path is None or self._path_s is None or len(self.path) < 2:
             return  # no usable reference path
 
         self._update_maneuver()
@@ -278,14 +436,23 @@ class PurePursuitNode(Node):
 
         ex, ey, eyaw = self.ego
 
+        proj = project_ego_cached(self.path, self._path_s, ex, ey)
+
         # cross-track error for monitoring (later 0x102 Path_Error source)
-        cte = pp.cross_track_error(self.path, ex, ey)
+        cte = proj["cross_track"]
         err = Float32()
         err.data = float(cte)
         self.error_pub.publish(err)
 
         # goal / path-end -> stop
-        if pp.at_goal(self.path, ex, ey, self.goal_radius):
+        remaining = max(0.0, self._path_s[-1] - proj["arclen"])
+        goal_reached = False
+        if self.goal is not None:
+            gx, gy = self.goal
+            goal_reached = math.hypot(ex - gx, ey - gy) <= self.goal_radius
+        else:
+            goal_reached = remaining <= self.goal_radius
+        if goal_reached:
             self._cte_integral = 0.0
             self._cte_prev = None
             self._publish_cmd(0.0, 0.0, DRIVING_STATE_STOP)
@@ -294,23 +461,35 @@ class PurePursuitNode(Node):
                 "cte_m": cte,
                 "remaining_m": 0.0,
                 "goal_radius_m": self.goal_radius,
+                "goal_x_m": None if self.goal is None else self.goal[0],
+                "goal_y_m": None if self.goal is None else self.goal[1],
                 "maneuver_phase": self._mnv_phase,
             })
             return
 
-        proj = pp.project_ego(self.path, ex, ey)
-
         # longitudinal: linear decel ramp on goal approach (slow_radius/min_speed)
-        remaining = max(0.0, pp.cumulative_arclen(self.path)[-1] - proj["arclen"])
         v_cmd = pp.approach_speed(remaining, self.target_speed_mps,
                                   self.slow_radius_m, self.min_speed_mps)
 
         ld = pp.lookahead_distance(v_cmd, self.lookahead_gain,
                                    self.lookahead_offset, self.lookahead_min,
                                    self.lookahead_max)
-        target, _ = pp.find_lookahead_point(self.path, proj["arclen"], ld)
-        kappa, _ = pp.pursuit_curvature(ex, ey, eyaw, target[0], target[1], ld)
-        delta = pp.steering_angle(kappa, self.wheelbase_m)
+        target, target_station, target_lx, target_ly, target_dist, target_reselected = (
+            select_forward_target(self.path, self._path_s, proj["arclen"], ld,
+                                  ex, ey, eyaw)
+        )
+        kappa, alpha = pp.pursuit_curvature(ex, ey, eyaw, target[0], target[1], ld)
+        # Target-behind guard: when |alpha| > 90 deg the look-ahead point has fallen
+        # behind the vehicle (large heading error) and the pursuit law
+        # kappa = 2*sin(alpha)/Ld degenerates -> 0 at 180 deg, so the vehicle drives
+        # straight away instead of turning back. Command full lock toward the target
+        # side until it comes back in front. SIL-verified 2026-06-17 (180 deg recovers
+        # vs drives off; 90/135 deg and lateral offset cases unchanged). Reproduces the
+        # field "180 deg heading flip -> went straight" failure.
+        if abs(alpha) > math.pi / 2.0:
+            delta = math.copysign(self.max_steer_rad, alpha)
+        else:
+            delta = pp.steering_angle(kappa, self.wheelbase_m)
         pp_delta = delta
         pid_trim = 0.0
 
@@ -329,12 +508,18 @@ class PurePursuitNode(Node):
             delta -= pid_trim
 
         lane_trim = 0.0
-        if self.use_lane_correction and self.lane_dev is not None:
+        lane_fresh = (
+            self._last_lane_time is not None
+            and (self.get_clock().now() - self._last_lane_time).nanoseconds * 1e-9
+            <= self.lane_dev_timeout_s
+        )
+        if self.use_lane_correction and self.lane_dev is not None and lane_fresh:
             lane_trim = self.lane_correction_gain * self.lane_dev
             delta += lane_trim
 
         delta = pp.clamp_steer(delta, self.max_steer_rad)
-        self._publish_cmd(v_cmd, math.degrees(delta), DRIVING_STATE_AUTONOMOUS)
+        steer_cmd_deg = command_steer_deg(delta)
+        self._publish_cmd(v_cmd, steer_cmd_deg, DRIVING_STATE_AUTONOMOUS)
         self._publish_debug({
             "reason": "path_tracking",
             "cte_m": cte,
@@ -343,10 +528,17 @@ class PurePursuitNode(Node):
             "lookahead_m": ld,
             "target_x_m": target[0],
             "target_y_m": target[1],
-            "pp_steer_deg": math.degrees(pp_delta),
+            "target_s_m": target_station,
+            "target_local_x_m": target_lx,
+            "target_local_y_m": target_ly,
+            "target_dist_m": target_dist,
+            "target_reselected": target_reselected,
+            "pp_steer_deg": command_steer_deg(pp_delta),
+            "pp_steer_internal_deg": math.degrees(pp_delta),
             "pid_trim_deg": math.degrees(pid_trim),
             "lane_trim_deg": math.degrees(lane_trim),
-            "final_steer_deg": math.degrees(delta),
+            "final_steer_deg": steer_cmd_deg,
+            "final_steer_internal_deg": math.degrees(delta),
             "maneuver_phase": self._mnv_phase,
         })
 

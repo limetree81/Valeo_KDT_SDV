@@ -1,14 +1,10 @@
-"""ui_command_node tests over a python-can virtual bus (in-process, no root/vcan)."""
+"""ui_command_node tests for CAN UI decode -> ROS command publication."""
 
-import can
 import pytest
 import rclpy
 
 from valeo_can_bridge.can_codec import CanCodec
 from valeo_can_bridge.ui_command_node import UiCommandNode
-
-VEHICLE_CHANNEL = "ui_estop_test"
-
 
 @pytest.fixture(scope="module", autouse=True)
 def ros_context():
@@ -19,51 +15,40 @@ def ros_context():
 
 @pytest.fixture
 def node(monkeypatch):
-    monkeypatch.setattr(UiCommandNode, "open_buses", lambda self: None)
+    monkeypatch.setattr(UiCommandNode, "open_bus", lambda self: None)
     n = UiCommandNode()
-    n.estop_bus = can.interface.Bus(
-        interface="virtual", channel=VEHICLE_CHANNEL, receive_own_messages=False
-    )
+    n._estops = []
+    n._cancels = []
+    n._goals = []
+    n.estop_pub.publish = lambda m: n._estops.append(bool(m.data))
+    n.goal_cancel_pub.publish = lambda m: n._cancels.append(bool(m.data))
+    n.goal_pub.publish = lambda m: n._goals.append(m)
     yield n
-    n.estop_bus.shutdown()
-    n.estop_bus = None
     n.destroy_node()
 
 
-def test_estop_command_emits_0x010_estop(node):
+def test_estop_command_publishes_estop_request(node):
     c = CanCodec()
-    veh_rx = can.interface.Bus(interface="virtual", channel=VEHICLE_CHANNEL)
 
     sig = c.zeros("UI_Command"); sig["Estop_Command"] = 1
     fid, data = c.encode("UI_Command", sig)
     node.handle_frame(fid, data)  # what the reader thread would call
 
-    msg = veh_rx.recv(timeout=1.0)
-    veh_rx.shutdown()
-    assert msg is not None and msg.arbitration_id == 0x010
-    name, dec = c.decode(0x010, msg.data)
-    assert name == "STM32_Control_Command"
-    assert str(dec["Control_Flag"]) == "E_Stop"
-    assert dec["Target_Speed_mmps"] == 0
-    assert str(dec["Driving_State_Cmd"]) == "Stop"
+    assert node._estops == [True]
 
 
 def test_normal_command_does_not_estop(node):
     c = CanCodec()
-    veh_rx = can.interface.Bus(interface="virtual", channel=VEHICLE_CHANNEL)
 
     sig = c.zeros("UI_Command"); sig["Estop_Command"] = 0
     fid, data = c.encode("UI_Command", sig)
     node.handle_frame(fid, data)
 
-    msg = veh_rx.recv(timeout=0.2)
-    veh_rx.shutdown()
-    assert msg is None
+    assert node._estops == []
 
 
 def test_reserved_command_id_4_does_not_estop(node):
     c = CanCodec()
-    veh_rx = can.interface.Bus(interface="virtual", channel=VEHICLE_CHANNEL)
 
     sig = c.zeros("UI_Command")
     sig["Command_Id"] = 4
@@ -71,9 +56,7 @@ def test_reserved_command_id_4_does_not_estop(node):
     fid, data = c.encode("UI_Command", sig)
     node.handle_frame(fid, data)
 
-    msg = veh_rx.recv(timeout=0.2)
-    veh_rx.shutdown()
-    assert msg is None
+    assert node._estops == []
 
 
 def test_goal_pose_built_from_frame(node):
@@ -90,3 +73,41 @@ def test_goal_pose_built_from_frame(node):
     # yaw 90deg -> qz=sin(45)=0.7071, qw=cos(45)=0.7071
     assert abs(pose.pose.orientation.z - 0.70710678) < 1e-6
     assert abs(pose.pose.orientation.w - 0.70710678) < 1e-6
+
+
+def test_valid_goal_pose_does_not_touch_estop(node):
+    # E-Stop는 래치다: 목표점은 안전 래치를 풀지 않는다(과거 fail-open 제거).
+    # 해제는 UI_Command Estop_Command=2로만 한다(아래 테스트).
+    c = CanCodec()
+    sig = c.zeros("UI_Goal_Pose")
+    sig.update({"Goal_X_m": 1.5, "Goal_Y_m": -2.0, "Goal_Yaw_deg": 90.0, "Goal_Valid_Flag": 1})
+    fid, data = c.encode("UI_Goal_Pose", sig)
+
+    node.handle_frame(fid, data)
+
+    assert node._estops == []        # 목표점은 estop을 건드리지 않는다
+    assert node._goals != []
+    assert node._cancels == []       # a valid goal is not a cancel
+
+
+def test_estop_clear_command_releases_latch(node):
+    # 명시적 해제: Estop_Command=2 -> /ui/estop_request=False (deliberate re-arm).
+    c = CanCodec()
+    sig = c.zeros("UI_Command"); sig["Estop_Command"] = 2
+    fid, data = c.encode("UI_Command", sig)
+    node.handle_frame(fid, data)
+
+    assert node._estops == [False]
+
+
+def test_clear_goal_publishes_cancel(node):
+    c = CanCodec()
+    sig = c.zeros("UI_Goal_Pose")
+    sig.update({"Goal_X_m": 0.0, "Goal_Y_m": 0.0, "Goal_Yaw_deg": 0.0, "Goal_Valid_Flag": 0})
+    fid, data = c.encode("UI_Goal_Pose", sig)
+
+    node.handle_frame(fid, data)
+
+    assert node._cancels == [True]   # UI "Clear Goal" -> /goal_cancel
+    assert node._goals == []         # no goal published
+    assert node._estops == []        # soft stop, estop left untouched

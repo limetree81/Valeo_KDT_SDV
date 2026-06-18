@@ -1,0 +1,271 @@
+# =============================================================================
+#  Valeo 자율주행 — 공통 설정 (common.yaml) : 시뮬레이션·하드웨어 공유 베이스
+# =============================================================================
+#  설정은 세 파일로 나뉜다:
+#    common.yaml  — 시뮬·하드웨어가 공유하는 모든 값(여기, 완전한 베이스).
+#    sim.yaml     — 시뮬레이션일 때만 다른 값(common 위에 덮어씀).
+#    hw.yaml      — 하드웨어일 때만 다른 값(common 위에 덮어씀).
+#  런치가 common 을 먼저 읽고 모드 파일(sim/hw)을 그 위에 병합한다:
+#    system_sil.launch.py -> common + sim   (하드웨어 불요)
+#    system.launch.py     -> common + hw    (실차)
+#
+#  → 시뮬과 하드웨어가 공유하는 값은 여기 common 한 곳만 고치면 둘 다 반영된다.
+#    모드별로만 다른 값은 sim.yaml / hw.yaml 에서 따로 적는다.
+#  편집 후 재빌드 불필요 — 런치가 절대경로를 직접 읽는다. 다시 launch 하면 적용.
+#
+#  표기: [실측]     = 실측으로 확정된 값.
+#        [확인필요] = 사람이 실측/협의로 확정해야 하는 값(임의값 금지).
+#        [문서고정] = docs(project-report/can-interface)에서 온 고정값. 바꾸지 말 것.
+#        [환경]     = 하드웨어·네트워크 환경에 맞춰 조정.
+#        [모드분리] = 시뮬/하드웨어가 다른 값 — 실제 값은 sim.yaml/hw.yaml 에서 덮어씀.
+#  근거 문서는 ~/team-guide/docs 아래. 절번호(§)는 project-report.md 기준.
+# =============================================================================
+
+shared:
+
+  # ---------------------------------------------------------------------------
+  # 1. 실행 모드
+  # ---------------------------------------------------------------------------
+  # [모드분리] sim/hw 표식 — 실제 값은 sim.yaml/hw.yaml 이 덮어쓴다(여기는 베이스 기본값).
+  #   sim : SIL — sil_vehicle_sim이 /ego_pose를 만드는 소프트웨어 루프(하드웨어 불요).
+  #   hw  : 실차 — 실제 LiDAR/카메라/CAN/GPS 사용.
+  run_mode: sim
+
+  # ---------------------------------------------------------------------------
+  # 2. 차량 제원  (아커만 조향 유아용 전동차)
+  # ---------------------------------------------------------------------------
+  # [실측] 축거(앞뒤 차축 거리). 실측값. Pure Pursuit 자전거모델과 sim이 함께 쓴다.
+  #   주의 — wheel_track_m(윤거, 좌우 거리)와 다른 양이다(축거 = 앞뒤 차축 거리).
+  wheelbase_m: 0.583
+  # [실측] 최대 조향각 한계. 실측값. Pure Pursuit 자전거모델 기준 '등가 조향각'이며,
+  #   CAN 명령각(0x010)이나 좌우 개별 바퀴각이 아니다.
+  max_steer_deg: 11.0
+  # [실측] 윤거(좌우 바퀴 거리). can_bridge_node 오도메트리 yaw 계산용.
+  #   전륜 윤거 0.48 m, 후륜 윤거 0.50 m(실측). 후륜 인코더 오도메트리 기준이라 0.50 m를 쓴다.
+  wheel_track_m: 0.50
+  # [환경] 운용 속도(목표). docs/00_project-overview: 3~5 km/h. 보수적 하단 3 km/h.
+  target_speed_mps: 0.833      # 3.0 km/h
+  # 목적지 정지 반경(m). docs 수치 없음 — 저속 정지 허용오차. [확인필요]
+  goal_radius_m: 0.3
+  # 목적지 접근 감속 램프: slow_radius 안에서 잔여거리 비례 감속, min_speed 하한.
+  #   docs 수치 없음 — [확인필요] 실차 정지 품질 보고 튜닝. 정지는 goal_radius 컷이 담당.
+  pp_slow_radius_m: 2.0
+  pp_min_speed_mps: 0.2
+  # Pure Pursuit 횡오차 PID 잔차 보정(report §3.3: "PID는 잔차 보정에만").
+  #   무잡음 SIL에선 잔차가 없어 이득 검증 불가 — 기본 0(=순수 PP, 기존 검증 동작).
+  #   [확인필요] 실차에서 정상상태 cte 보고 튜닝. 부호: cte 왼쪽+, 트림은 -cte 방향.
+  pp_cte_kp: 0.0
+  pp_cte_ki: 0.0
+  pp_cte_kd: 0.0
+  # look-ahead 하한/상한(m). 문서 앵커 0.4m는 조향한계 실측(11°, 최소회전반경 3.1m)
+  #   이전 값 — Ld=0.4는 SIL에서 한계 사이클(잔여 진동 0.187m), 0.8로 9배 개선(0.021m).
+  #   [SIL실측 2026-06-10] 3~5km/h에선 사실상 Ld=0.8 상수. 실차 재튜닝 가능.
+  pp_lookahead_min_m: 0.8
+  pp_lookahead_max_m: 1.2
+  # 장애물 정지 게이트(obstacle_reaction_node): /detections(YOLO 단안 거리) 기준 소프트 정지.
+  #   진입: dist <= stop / 해제: dist > release (히스테리시스, release > stop 유지). [확인필요] 실차 튜닝 전.
+  obstacle_stop_distance_m: 2.0
+  obstacle_release_distance_m: 3.0
+  # /detections confidence 최소값(미만이면 장애물로 보지 않음).
+  obstacle_confidence_threshold: 0.4
+  # 탐지 두절 fail-safe: 마지막 /detections 수신 후 이 시간 넘기면 정지(yolo 10Hz 하트비트 기준
+  #   4주기). 첫 수신 전에는 미적용(인지 없는 SIL 런치 보호). [확인필요] 실 카메라 fps 보고 튜닝.
+  obstacle_detection_timeout_s: 0.4
+  # LiDAR 폴백 게이트(/lidar_obstacles, laser 프레임 전방 회랑): 회랑 반폭과
+  #   LIDAR_ONLY 모드의 점군 두절 정지 시간. [확인필요] 실차에서 회랑 폭·laser 방위 확인.
+  obstacle_corridor_half_width_m: 0.45
+  obstacle_lidar_timeout_s: 1.0
+  # 회피 기동(NUDGE/OVERTAKE, 행동 FSM 연동) — 판정은 게이트, 실행은 pure_pursuit.
+  #   인터페이스: docs/decisions/2026-06-10_fsm-control-interface.md.
+  #   [확인필요] 전부 SIL 튜닝값 — 실차(조향한계 11°, 정지거리 2m, 코스 차로폭) 검증 전.
+  maneuver_side: left                 # 회피 방향(데모 코스 협의: 좌측 회피/추월)
+  maneuver_nudge_offset_m: 0.6        # NUDGE 측방 오프셋
+  maneuver_overtake_offset_m: 1.0     # OVERTAKE(반대 차로) 오프셋 — 코스 차로폭 확인 전 가정
+  maneuver_ramp_m: 2.5                # 오프셋 코사인 램프 길이
+  maneuver_clear_after_m: 1.0         # 장애물 지나 오프셋 유지 거리
+  maneuver_nudge_range_m: 8.0         # nudge 측방 회랑 검사 전방 범위
+  maneuver_overtake_range_m: 12.0     # overtake 회랑 검사 범위(마주오는 차로라 길게)
+  maneuver_bubble_long_m: 0.6         # 기동 중 비상 버블(전방 박스) 길이
+  maneuver_bubble_half_m: 0.30        # 버블 반폭(차폭 절반 0.275m + 여유)
+  maneuver_min_trigger_dist_m: 1.5    # 장애물이 이보다 가까우면 기동 불가(정지-대기)
+
+  # ---------------------------------------------------------------------------
+  # 3. CAN 버스
+  # ---------------------------------------------------------------------------
+  # [모드분리][환경] python-can 인터페이스. sim.yaml=virtual / hw.yaml=socketcan 으로 덮어씀.
+  can_interface: virtual
+  # [환경] 모든 CAN은 단일 CANable 버스 can1을 공유한다. can0은 사용하지 않는다.
+  #   아래 두 키는 '프레임 그룹' 구분용 라벨일 뿐, 물리 채널은 둘 다 can1이다.
+  #   차내 프레임(0x010 제어, 0x020/0x021 피드백) — can1.
+  can_channel_invehicle: can1
+  # 차외 프레임(0x100~0x10D 텔레메트리, 0x200/0x201 UI) — 동일 버스 can1.
+  can_channel_outvehicle: can1
+  # [문서고정] 500 kbps (docs/03_architecture, 02_can-interface).
+  can_bitrate: 500000
+  # Jetson 내부 /path_tracker/cmd 갱신 watchdog. RViz/YOLO 부하 중 200ms 기본값은
+  # 정상 제어 프레임 사이에 speed=0 holdover를 끼워 넣어 stop/go 진동을 만들 수 있다.
+  # 실차 안전상 마지막 명령을 오래 끌고 가지 않도록 1s부터 재검증한다.
+  can_command_timeout_ms: 1000
+  # [결정] 0x010 E-Stop 송신자 = ui_command. UI E-Stop 요청(0x200 Estop_Command)을
+  #   0x010 Control_Flag=255로 변환 송신하고, can_bridge는 정상 제어 0x010만 송신(역할 분리).
+  #   DBC 2026-06-12 업데이트로 Command_Id=4는 Reserved화 → E-Stop 요청은 Estop_Command 단일 경로.
+  #   DBC↔코드(ui_command_node) 정합 확인됨.
+  estop_sender: ui_command
+
+  # ---------------------------------------------------------------------------
+  # 4. 위치 추정 (robot_localization 이중 EKF + GPS ENU)
+  # ---------------------------------------------------------------------------
+  # [환경] EKF 구성: "dual"(local odom→base + global map→odom, GPS 포함) / "local_only".
+  ekf_mode: dual
+  # [확인필요] 실차 /ego_pose 소스: odom_to_ego_node가 이 Odometry를 PoseStamped로
+  #   변환해 계획/제어에 공급한다. dual이면 /odometry/global(map), local_only이면
+  #   /odometry/filtered(odom). 단 EKF map 프레임과 hd_path 로컬 프레임 정합(datum)은
+  #   별도 과제(README §부족한 것).
+  ego_pose_source: /odometry/global
+  # [환경] GPS 시리얼 포트/보레이트 (MicoAir M10, CP2102 USB-TTL).
+  gps_port: /dev/serial/by-id/usb-Silicon_Labs_CP2102_USB_to_UART_Bridge_Controller_0001-if00-port0
+  gps_baud: 115200
+  gps_coordinate_model: ecef_enu
+  gps_min_fix_status: 0
+  gps_require_known_covariance: true
+  gps_min_horizontal_covariance_m2: 0.01
+  gps_min_vertical_covariance_m2: 0.04
+  gps_default_horizontal_covariance_m2: 4.0
+  gps_default_vertical_covariance_m2: 9.0
+  gps_max_horizontal_covariance_m2: 25.0
+  gps_max_vertical_covariance_m2: 100.0
+  gps_max_datum_distance_m: 5000.0
+  prefer_gps_heading: true
+  gps_heading_timeout_ms: 500.0
+  gps_heading_speed_threshold_mps: 0.2
+  gps_heading_max_accuracy_deg: 25.0
+  # [확인필요] 대구 지역 자기편차. pivot 문서 "약 9°W 내외". 부호·정밀값 확정 필요.
+  magnetic_declination_deg: -9.0
+  # 지자기 나침반(compass_node, QMC5883L) 하드아이언 오프셋 [캘리브 2026-06-16,
+  #   tools/mag_calibrate.py 회전 수집, 비율1.06]. 변환 atan2(-X',-Y'). /imu/mag(yaw) 발행.
+  #   ★ EKF 절대 yaw 소스로 융합 — 프레임/부호 실차 미검증(GPS course와 대조 필요).
+  compass_x_offset: 149.5
+  compass_y_offset: -252.5
+  # [문서고정] ENU 규약 yaw 오프셋 π/2 (navigation-pivot).
+  yaw_offset_enu_rad: 1.5708
+  # [결정고정] 시스템 datum(0x108) = 구역 QGIS 점, 고정 상수. 첫-fix 방식 아님.
+  #   정본: docs/decisions/2026-06-10_datum-fixed.md. datum_node·gps_enu_bridge 기본값과 동기 유지.
+  #   alt 0.0 = gps_enu_bridge 고정 모드의 기존 alt0 값(0x108은 lat/lon만 송신).
+  datum_lat: 35.8341190
+  datum_lon: 128.6862139
+  datum_alt: 0.0
+
+  # ---------------------------------------------------------------------------
+  # 5. HD 차로 중심선 경로  (Tier 3 — 게이팅)
+  # ---------------------------------------------------------------------------
+  # [확인필요] HD 정밀도로지도 사용 여부(go/no-go). false면 teach-and-repeat로 강등.
+  #   navigation-pivot 결정규칙: "데모/AI 코어를 위협하면 한 단계 얕게".
+  hd_map_enabled: true
+  # [환경] HD 맵(ENU json) 경로.
+  map_path: ~/maps/testarea_all_enu.json
+  # [결정고정] 데모 경로 = 차로 중심선 112525(단일 링크, 길이 219.5 m). 83485는 폐기.
+  #   정본: docs/decisions/2026-06-10_datum-fixed.md §3.B.
+  route_link_ids: []
+  # 임의 목적지 라우팅: route_link_ids가 비면 목적지(/goal_pose)까지 2023 a2_link 망에서
+  #   방향성 그래프 탐색으로 경로 생성. ★ 이 키가 없으면 비어있을 때 best-effort
+  #   fallback 체이닝(토폴로지 없음=나쁨)으로 빠지므로 dynamic_routing:true 필수.
+  dynamic_routing: true
+  lane_change_penalty_m: 8.0
+  # [결정고정] HD좌표→로컬프레임 오프셋 = -(datum ENU (658.3042, 190.2895)).
+  #   route 시작점 기준이 아니라 datum 기준이다(전 구성요소 공통 프레임).
+  #   datum이 바뀌면 오프라인 재계산(손으로 임의값 넣지 말 것).
+  map_offset_xy: [-659.0465, -189.6926]
+  # SIL 초기 자세 [x, y, yaw(rad)] — route 112525 시작 접선(datum 프레임,
+  #   hd_planning path_geometry로 오프라인 계산: chain_by_ids+resample 0.2 m).
+  initial_pose_xy_yaw: [106.4352, -46.3437, 3.0164]
+
+  # ---------------------------------------------------------------------------
+  # 6. 인지 — LiDAR / 카메라
+  # ---------------------------------------------------------------------------
+  # [문서고정] DBSCAN (§3.4.2). 튜닝 가능하나 docs 기본값.
+  dbscan_eps: 0.3
+  dbscan_min_samples: 5
+  # [문서고정] 점유 그리드 (§3.4.4).
+  occupancy_resolution_m: 0.05
+  occupancy_l_occ: 0.85
+  occupancy_l_free: -0.40
+  occupancy_clip: 5.0
+  # [확인필요] 점유 그리드 창 크기(m). docs 수치 없음 — 차속·시야 보고 조정.
+  occupancy_size_m: 10.0
+  # [환경] 전방 카메라 (IMX708 CSI / v4l2).
+  #   주의: 기존 camera_node.py는 cv2.VideoCapture(0) 등 값을 하드코딩하고 ROS
+  #   파라미터를 읽지 않는다(기존 코드 수정 금지). 아래 값은 문서/참고용이며 실제
+  #   변경은 camera_node 담당(장현근)이 처리해야 한다. [확인필요]
+  camera_device: 0
+  camera_width: 640
+  camera_height: 480
+  camera_fps: 30
+  # [환경] RPLIDAR C1 시리얼 (docs/03: UART 460800bps). USB 순서 대신 by-id 고정 경로를 쓴다.
+  lidar_serial_port: /dev/serial/by-id/usb-Silicon_Labs_CP2102N_USB_to_UART_Bridge_Controller_c4699a05086ff01199dc4d9b1045c30f-if00-port0
+  lidar_serial_baudrate: 460800
+
+  # ---------------------------------------------------------------------------
+  # 7. 비전 차선 (lane_fusion — Pi5에서 UDP 수신)  [Tier 1 코어]
+  # ---------------------------------------------------------------------------
+  # [환경] Pi5 좌/우 차선 UDP 포트 (docs/03 네트워크: 9001/9002).
+  lane_udp_port_left: 9001
+  lane_udp_port_right: 9002
+  # 패킷 포맷은 Pi 정본 packet.py(<IIhBB, 12바이트)로 고정 — 노드가 packet.unpack 사용.
+  # 차선 추종을 제어에 반영할지(pure_pursuit). 배선 ARM — true지만 gain=0이라
+  #   조향 권한 0. 실차에서 gain을 ros2 param set으로 서서히 올려 라이브 튜닝한다.
+  use_lane_correction: true
+  # 횡방향 제어 게인(rad per m) — pure_pursuit 소비. [확인필요] 실차 튜닝값.
+  #   부호 확정: 양수 = 우드리프트(lane_dev>0) 시 좌조향 복귀(중앙으로). 0=무효(현재).
+  lane_correction_gain: 0.0
+  # 차선값 staleness 타임아웃(s) — 이 시간 새 /lane/center_deviation이 없으면 보정 해제.
+  #   드롭아웃 중 낡은 편차로 계속 조향하는 것 방지. [확인필요] 실차 발행률 보고 조정.
+  lane_dev_timeout_s: 0.5
+  # pivot "중앙선에서 일정 오프셋 우측 유지". 융합 출력(편차 m)에서 이 값을 뺌. 0=무효.
+  lane_center_offset_m: 0.0
+  # --- LaneFusion 튜닝값 (출처: Pi config.yaml control:, 2026-06-11 캘리브) ---
+  #   Pi가 보내는 lane_x_mm = 차-측면→차선 거리(중앙 ~1190mm). LaneFusion이 부호편차로 변환.
+  lane_centered_distance_mm: 1190.0    # 중앙 정렬 시 차-측면→차선 거리(mm)
+  lane_min_conf: 60                    # 이 신뢰도 미만 측정은 무시
+  lane_stale_after_ms: 120.0           # 도착 후 이 시간 내라야 "현재" 측정(~2패킷@20Hz)
+  lane_hold_timeout_ms: 300.0          # 양쪽 갭 동안 마지막값 유지 한계, 이후 추정 없음
+  lane_max_lateral_speed_mmps: 1500.0  # 슬루레이트 제한(한프레임 글리치 클램프), 0=비활성
+
+  # ---------------------------------------------------------------------------
+  # 8. 안전 — 운영모드 FSM (behavior_fsm)  [§3.5.2 문서고정 임계값]
+  # ---------------------------------------------------------------------------
+  fsm_to_light_gpu_pct: 85.0       # GPU>85% AND 추론>150ms -> Light
+  fsm_to_light_latency_ms: 150.0
+  fsm_to_lidar_gpu_pct: 95.0       # GPU>95% AND 추론>300ms -> AI 배제
+  fsm_to_lidar_latency_ms: 300.0
+  fsm_scan_timeout_ms: 500.0       # /scan 500ms 끊김 -> 정지
+  fsm_camera_timeout_ms: 200.0     # 카메라 200ms 끊김 -> LiDAR 단독
+  # 행동 FSM 장애물 입력(/obstacle_stop_active, 게이트 상태 미러) 신선도(s).
+  fsm_obstacle_input_timeout_s: 1.0
+  # 디스인게이지/fail-safe 이벤트 영속 CSV (§3.5.2 "원인 코드와 함께 적재"). 빈값=끔.
+  fsm_event_log: ~/valeo_kpi_logs/disengagements.csv
+
+  # ---------------------------------------------------------------------------
+  # 9. AI 동적 최적화 (edge_optimizer -> /model_mode)  [§3.5.1]
+  # ---------------------------------------------------------------------------
+  # FSM과 동일 임계 사용. /model_mode: "heavy"/"light"/"lidar_only".
+  # 동적 해상도 단계 (§3.5.1: 정상 640 / 과부하 416 / 심각 320). [문서고정]
+  edge_res_normal: 640
+  edge_res_overload: 416
+  edge_res_critical: 320
+
+  # ---------------------------------------------------------------------------
+  # 10. 모니터링 — KPI 로거 (rosbag2/CSV)
+  # ---------------------------------------------------------------------------
+  # [환경] CSV 출력 디렉터리.
+  kpi_log_dir: ~/valeo_kpi_logs
+  kpi_log_period_s: 0.5
+  # 후방 모니터 UDP 포트 (docs/03: 9003). [환경]
+  rear_monitor_udp_port: 9003
+
+  # ---------------------------------------------------------------------------
+  # 11. 토픽/프레임 이름  (기본 유지 — 노드 간 합의된 경계)
+  # ---------------------------------------------------------------------------
+  frame_map: map
+  frame_odom: odom
+  frame_base: base_link
+  frame_laser: laser

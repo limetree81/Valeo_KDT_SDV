@@ -124,8 +124,6 @@ def _setup(context, *args, **kwargs):
         parameters=[{
             "can_interface": s["can_interface"],
             "ui_channel": s["can_channel_outvehicle"],
-            "vehicle_channel": s["can_channel_invehicle"]
-                if s["estop_sender"] == "ui_command" else s["can_channel_outvehicle"],
             "can_bitrate": int(s["can_bitrate"]),
         }]))
 

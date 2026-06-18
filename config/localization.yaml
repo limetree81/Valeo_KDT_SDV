@@ -6,7 +6,8 @@
 #  단일 진실 공급원이 아니다. 실제로 코드가 읽는 값은 아래 "출처"에 적힌 파일이다:
 #    - 이중 EKF : src/valeo_odom_bridge/config/ekf_local.yaml, ekf_global.yaml
 #    - 시스템 공통: ~/ros2_ws/config/common.yaml (런타임 정본)
-#    - GPS/IMU  : src/gps.py, src/valeo_odom_bridge/valeo_odom_bridge/can_odom_bridge.py
+#    - GPS      : ubx_fix_bridge(시리얼 UBX→/fix) + gps_enu_bridge(/fix→/odometry/gps)
+#    - IMU/엔코더: src/valeo_odom_bridge/valeo_odom_bridge/can_odom_bridge.py
 #  이 파일은 "지금 코드에 박혀 있는 값"을 사람이 한 장으로 보기 위한 문서다.
 #  값을 바꾸려면 이 파일이 아니라 위 출처 파일을 바꿔야 실제로 반영된다.
 # =============================================================================
@@ -37,21 +38,15 @@ gps:
   baud: 115200
   # GPS 네이티브 발행률. 코드/설정에 명시값 없음(M10 기본 10Hz 가정). TODO(verify) 실측.
   native_rate_hz: 10            # [확인필요] 코드 근거 없음 — 회의 힌트
-  # gps.py가 /odometry/gps에 싣는 공분산은 '고정값'이다(품질 적응 없음).
-  #   출처: src/gps.py:74-76
-  published_covariance:
-    x: 0.25                     # covariance[0]
-    y: 0.25                     # covariance[7]
-    yaw: 0.06                   # covariance[35]
-  # --- 제안 파라미터 (아직 코드에 없음) -------------------------------------
-  # GPS 음영(건물 사이)에서 비정상 공분산(예: 1.84e13)이 들어오면 EKF gain→0,
-  # 위치가 0에 고착되는 버그가 관측됨(test_log 6/12 참조). 임계 초과 시 측정을
-  # "신뢰도 낮음"으로 대체하는 reject/replacement 파라미터.
-  #   ⚠️ 현재 코드(gps.py / ekf_*.yaml)에 rejection_threshold 구현 없음.
-  #   robot_localization의 odomN_pose_rejection_threshold 적용 또는 gps.py에서
-  #   상한 공분산 대체로 구현 후보. 데모 후 결정. TODO(post-demo)/TODO(verify).
-  reject_covariance_threshold: null   # [미구현] 제안값 — 임의 숫자 넣지 말 것
-  reject_replacement_covariance: null # [미구현] 신뢰도 낮춤 대체 공분산
+  # /odometry/gps 공분산은 '적응형'이다(2026-06-17 코드 확인). 고정 아님.
+  #   ubx_fix_bridge: u-blox hAcc/vAcc → position_covariance(=hAcc², DIAGONAL_KNOWN).
+  #   gps_enu_bridge: 그 공분산을 읽어 >max(25m²/100m²)·status<min·비정상이면 거부,
+  #     min에서 floor(min/max/default_*_covariance_m2 파라미터). (출처: 두 노드 코드)
+  #   ※ 옛 'gps.py 고정 0.25' 기록은 폐기 — gps.py(smbus2 I2C)는 미사용 standalone.
+  # GPS 게이팅 현황:
+  #   - 공분산 적응·상한 거부: 구현됨(gps_enu_bridge, 위).
+  #   - EKF innovation 거부: ekf_global.yaml odom1_pose_rejection_threshold=5.0 (2026-06-17 추가).
+  #   ⚠️ 둘 다 멀티패스 '바이어스'(자신있게 1~2m 틀린 fix)는 못 잡는다 → RTK/LiDAR 필요.
 
 imu:
   # BNO055 IMUPLUS 모드: 자기장 간섭으로 지자계(NDOF/지자계 절대 헤딩) 사용 불가 →

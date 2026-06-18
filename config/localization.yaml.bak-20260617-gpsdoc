@@ -1,0 +1,83 @@
+# SNAPSHOT (문서용). 코드는 아직 이 파일을 읽지 않음.
+# 코드가 이 yaml에서 읽도록 하는 리팩터는 데모 후. TODO(post-demo).
+# =============================================================================
+#  위치추정(이중 EKF + GPS ENU) 현재 값 스냅샷
+# -----------------------------------------------------------------------------
+#  단일 진실 공급원이 아니다. 실제로 코드가 읽는 값은 아래 "출처"에 적힌 파일이다:
+#    - 이중 EKF : src/valeo_odom_bridge/config/ekf_local.yaml, ekf_global.yaml
+#    - 시스템 공통: ~/ros2_ws/config/common.yaml (런타임 정본)
+#    - GPS/IMU  : src/gps.py, src/valeo_odom_bridge/valeo_odom_bridge/can_odom_bridge.py
+#  이 파일은 "지금 코드에 박혀 있는 값"을 사람이 한 장으로 보기 위한 문서다.
+#  값을 바꾸려면 이 파일이 아니라 위 출처 파일을 바꿔야 실제로 반영된다.
+# =============================================================================
+
+ekf:
+  # 이중 EKF. local = 휠+IMU만(GPS 없음, world=odom), global = local + GPS(world=map).
+  local:
+    frequency_hz: 50.0          # 출처: ekf_local.yaml:3
+    sensor_timeout_s: 0.2       # 출처: ekf_local.yaml:4
+    two_d_mode: true            # 출처: ekf_local.yaml:5
+    world_frame: odom           # 출처: ekf_local.yaml:11
+    inputs:                     # GPS 없음 — 휠 오도메트리 + IMU 상대 헤딩만
+      - /wheel/odom             # odom0 (yaw rate) — ekf_local.yaml:13
+      - /imu/data               # imu0  (yaw, yaw rate) — ekf_local.yaml:26
+  global:
+    frequency_hz: 30.0          # 출처: ekf_global.yaml:3
+    sensor_timeout_s: 0.3       # 출처: ekf_global.yaml:4
+    two_d_mode: true            # 출처: ekf_global.yaml:5
+    world_frame: map            # 출처: ekf_global.yaml:11
+    inputs:                     # local 입력 + GPS(x,y) 추가
+      - /wheel/odom             # odom0 — ekf_global.yaml:13
+      - /odometry/gps           # odom1 (x, y) — ekf_global.yaml:26
+      - /imu/data               # imu0  — ekf_global.yaml:39
+
+gps:
+  # MicoAir M10 (CP2102 USB-TTL). 출처: common.yaml:121-123
+  port: /dev/serial/by-id/usb-Silicon_Labs_CP2102_USB_to_UART_Bridge_Controller_0001-if00-port0
+  baud: 115200
+  # GPS 네이티브 발행률. 코드/설정에 명시값 없음(M10 기본 10Hz 가정). TODO(verify) 실측.
+  native_rate_hz: 10            # [확인필요] 코드 근거 없음 — 회의 힌트
+  # gps.py가 /odometry/gps에 싣는 공분산은 '고정값'이다(품질 적응 없음).
+  #   출처: src/gps.py:74-76
+  published_covariance:
+    x: 0.25                     # covariance[0]
+    y: 0.25                     # covariance[7]
+    yaw: 0.06                   # covariance[35]
+  # --- 제안 파라미터 (아직 코드에 없음) -------------------------------------
+  # GPS 음영(건물 사이)에서 비정상 공분산(예: 1.84e13)이 들어오면 EKF gain→0,
+  # 위치가 0에 고착되는 버그가 관측됨(test_log 6/12 참조). 임계 초과 시 측정을
+  # "신뢰도 낮음"으로 대체하는 reject/replacement 파라미터.
+  #   ⚠️ 현재 코드(gps.py / ekf_*.yaml)에 rejection_threshold 구현 없음.
+  #   robot_localization의 odomN_pose_rejection_threshold 적용 또는 gps.py에서
+  #   상한 공분산 대체로 구현 후보. 데모 후 결정. TODO(post-demo)/TODO(verify).
+  reject_covariance_threshold: null   # [미구현] 제안값 — 임의 숫자 넣지 말 것
+  reject_replacement_covariance: null # [미구현] 신뢰도 낮춤 대체 공분산
+
+imu:
+  # BNO055 IMUPLUS 모드: 자기장 간섭으로 지자계(NDOF/지자계 절대 헤딩) 사용 불가 →
+  #   자이로 기반 '상대' 헤딩. 시작 시 yaw=0, CW(+). 출처: can_odom_bridge.py:19-21
+  mode: IMUPLUS
+  # 대구 자기편차. 부호·정밀값 미확정. 출처: common.yaml:124-125
+  magnetic_declination_deg: -9.0   # [확인필요]
+  yaw_offset_enu_rad: 1.5708        # ENU 규약 π/2 [문서고정] — common.yaml:127
+
+datum:
+  # 고정 datum(0x108). 첫-fix 방식 아님. [결정고정] common.yaml:128-133
+  #   정본: docs/decisions/2026-06-10_datum-fixed.md
+  lat: 35.8341190
+  lon: 128.6862139
+  alt: 0.0
+
+ego_pose_can:
+  # /ego_pose → CAN 송신(can_uplink_node). 계획/제어/UI가 /ego_pose를 소비.
+  # CAN ID: DBC BO_ 269 Ego_Pose = 0x10D 로 확정(코드·DBC 일치).
+  #   출처: team-guide/can/valeo_project_can.dbc:205 (BO_ 269),
+  #         test_uplink_localization_frames.py:57 (decode 0x10D)
+  #   ⚠️ 과거 문서의 0x107은 오기 — 0x107은 Perception_Validation(BO_ 263) 프레임이다.
+  ego_pose_id: 0x10D
+  # DBC GenMsgCycleTime(BO_269) = 100ms. 출처: dbc:277.
+  #   uplink 노드는 20ms 마스터 틱으로 각 프레임의 DBC 주기에 맞춰 송신.
+  #   출처: can_uplink_node.py:147 (create_timer(0.02)), :119 (cycle_time_ms)
+  #   회의 힌트 "33ms 갱신을 10ms 송신"은 코드/DBC와 불일치 → TODO(verify).
+  ego_pose_period_ms: 100        # DBC 근거값. (회의 힌트 10ms는 미확인)
+  master_tick_ms: 20

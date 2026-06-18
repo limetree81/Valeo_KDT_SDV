@@ -25,6 +25,9 @@ pure_pursuit의 원시 명령을 받아 장애물/운영모드 조건에 따라 
   /maneuver/opposite_clear (Bool)  — overtake 오프셋(반대 차로) 회랑이 더 긴 범위로
                                      빈 경우. ★정적 점유 검사만 — 접근(마주오는) 물체의
                                      속도는 평가하지 않는다(실차 한계, 보수적 범위로 보완).
+  YOLO 거리/각도는 정면 장애물 후보와 측방 점유 보조 판단에 사용하고, LiDAR는 실제
+  측방 회랑 clear 판정의 기준으로 쓴다. 회피 가능하면 정지 게이트보다 회피 전이를
+  먼저 허용한다.
   /behavior_state 구독: NUDGE/OVERTAKE/RESUME 중에는 경로가 의도적으로 장애물 옆을
   지나므로 회랑/단안 게이트를 끄고, 전방 비상 버블(x≤bubble_long, |y|≤bubble_half)에
   점이 들어오면 즉시 정지한다(이 정지가 FSM의 기동 중단 신호).
@@ -75,6 +78,12 @@ class ObstacleReactionNode(Node):
         self.declare_parameter('maneuver_bubble_half_m', 0.30)
         # 장애물이 이보다 가까우면 기동 불가 판정(조향한계상 비킬 거리 부족).
         self.declare_parameter('maneuver_min_trigger_dist_m', 1.5)
+        # 회피 가능 시 stop 명령으로 먼저 덮지 않고 FSM이 NUDGE/OVERTAKE로 전이할 수
+        # 있게 한다. /obstacle_stop_active는 트리거로 계속 True를 발행한다.
+        self.declare_parameter('maneuver_preempt_stop', True)
+        # 회피 가능 판정은 cmd_raw 유무와 독립적으로 유지한다. 경로/제어가 잠시 멈춰도
+        # FSM 입력이 timeout으로 사라지지 않게 cmd 주기와 같은 20Hz 기본값을 둔다.
+        self.declare_parameter('maneuver_flag_period_s', 0.05)
 
         self._stop_dist = self.get_parameter('stop_distance_m').value
         self._release_dist = self.get_parameter('release_distance_m').value
@@ -90,6 +99,8 @@ class ObstacleReactionNode(Node):
         self._mnv_bubble_long = self.get_parameter('maneuver_bubble_long_m').value
         self._mnv_bubble_half = self.get_parameter('maneuver_bubble_half_m').value
         self._mnv_min_trigger = self.get_parameter('maneuver_min_trigger_dist_m').value
+        self._mnv_preempt_stop = bool(self.get_parameter('maneuver_preempt_stop').value)
+        self._mnv_flag_period = float(self.get_parameter('maneuver_flag_period_s').value)
         # 급정거 완화: 정지 시 감속 기울기 제한(m/s²). 0=비활성(즉시 정지).
         #   E-stop/비상버블은 예외(즉시). [확인필요] 실차 정지 품질 보고 튜닝.
         self.declare_parameter('decel_limit_mps2', 1.0)
@@ -112,6 +123,7 @@ class ObstacleReactionNode(Node):
         self._last_det_time = None
         self._timeout_stop = False
         self._yolo_dist = None      # 유효 탐지 거리(m), 없으면 None
+        self._yolo_angle_deg = 0.0  # YOLO 수평각(deg), 중앙=0, 좌/우 부호는 detector 기준
         # LiDAR 회랑 거리도 동일 원칙: 첫 수신 전에는 두절 정지를 걸지 않는다.
         self._last_lidar_time = None
         self._lidar_dist = None     # 회랑 내 최근접(m), 회랑이 비면 None
@@ -140,6 +152,8 @@ class ObstacleReactionNode(Node):
             Bool, '/maneuver/nudge_possible', 10)
         self._opp_pub = self.create_publisher(
             Bool, '/maneuver/opposite_clear', 10)
+        if self._mnv_flag_period > 0.0:
+            self.create_timer(self._mnv_flag_period, self._tick_maneuver_flags)
 
     # --- 입력 콜백 ----------------------------------------------------------
 
@@ -149,9 +163,11 @@ class ObstacleReactionNode(Node):
         self._last_det_time = time.monotonic()
         cls_id = msg.data[0]
         dist_m = msg.data[1]
+        angle_deg = msg.data[2] if len(msg.data) > 2 else 0.0
         conf   = msg.data[3]
         detected = cls_id >= 0 and 0.0 < dist_m and conf >= self._conf_thresh
         self._yolo_dist = float(dist_m) if detected else None
+        self._yolo_angle_deg = float(angle_deg) if detected else 0.0
 
     def _on_lidar(self, msg: PointCloud2):
         """단일 패스: 중앙 회랑 최근접 + 회피측 회랑(점유 여부) + 비상 버블."""
@@ -201,9 +217,27 @@ class ObstacleReactionNode(Node):
         if self._mode != 'LIDAR_ONLY':
             yolo_fresh = (self._last_det_time is not None
                           and now - self._last_det_time <= self._det_timeout)
-            if yolo_fresh and self._yolo_dist is not None:
+            if (yolo_fresh and self._yolo_dist is not None
+                    and self._yolo_in_corridor(self._corridor_half)):
                 dists.append(self._yolo_dist)
         return min(dists) if dists else None
+
+    def _yolo_xy(self):
+        if self._yolo_dist is None:
+            return None
+        a = math.radians(self._yolo_angle_deg)
+        return self._yolo_dist * math.cos(a), self._yolo_dist * math.sin(a)
+
+    def _yolo_in_corridor(self, half_width, center_y=0.0, max_x=None):
+        xy = self._yolo_xy()
+        if xy is None:
+            return False
+        x, y = xy
+        if x <= 0.0:
+            return False
+        if max_x is not None and x > max_x:
+            return False
+        return abs(y - center_y) <= half_width
 
     def _perception_timed_out(self, now):
         """모드별 인지 두절 판단. 첫 수신 전에는 적용하지 않는다(SIL 보호)."""
@@ -250,7 +284,7 @@ class ObstacleReactionNode(Node):
         self._cmd_pub.publish(out)
         self._stop_active_pub.publish(Bool(data=bool(stop_active)))
 
-    def _publish_stop(self, steering, immediate=False):
+    def _publish_stop(self, steering, immediate=True):
         self._emit_cmd(0.0, steering, DRIVING_STATE_STOP, CONTROL_FLAG_NORMAL,
                        stop_active=True, immediate=immediate)
 
@@ -261,17 +295,29 @@ class ObstacleReactionNode(Node):
     def _publish_maneuver_flags(self, now):
         """회피 가능 판정 발행 — lidar가 신선하고 장애물이 기동 가능 거리일 때만 True.
         (lidar 없이는 측방 여유를 확인할 수 없으므로 False = 정지-대기 유지.)"""
+        front_d = self._effective_distance(now)
+        nudge_c = self._mnv_side * self._mnv_nudge_off
+        ot_c = self._mnv_side * self._mnv_ot_off
+        yolo_blocks_nudge = self._yolo_in_corridor(
+            self._corridor_half, nudge_c, self._mnv_nudge_range)
+        yolo_blocks_opp = self._yolo_in_corridor(
+            self._corridor_half, ot_c, self._mnv_ot_range)
         ok_base = (self._mode != 'STOP' and self._lidar_fresh(now)
-                   and self._lidar_dist is not None
-                   and self._lidar_dist >= self._mnv_min_trigger)
-        self._nudge_pub.publish(Bool(data=bool(ok_base and self._nudge_clear)))
-        self._opp_pub.publish(Bool(data=bool(ok_base and self._opp_clear)))
+                   and front_d is not None and front_d >= self._mnv_min_trigger)
+        nudge = bool(ok_base and self._nudge_clear and not yolo_blocks_nudge)
+        opp = bool(ok_base and self._opp_clear and not yolo_blocks_opp)
+        self._nudge_pub.publish(Bool(data=nudge))
+        self._opp_pub.publish(Bool(data=opp))
+        return nudge, opp
+
+    def _tick_maneuver_flags(self):
+        self._publish_maneuver_flags(time.monotonic())
 
     def _on_cmd(self, msg: Float32MultiArray):
         if len(msg.data) < 4:
             return
         now = time.monotonic()
-        self._publish_maneuver_flags(now)
+        nudge_possible, opp_possible = self._publish_maneuver_flags(now)
 
         # FSM 운영모드 STOP = MRM 집행 — 다른 어떤 판단보다 우선.
         if self._mode == 'STOP':
@@ -287,6 +333,7 @@ class ObstacleReactionNode(Node):
                 # 비상 버블/측방 미확인 = 임박 위험 → 즉시 정지(기울기 제한 예외).
                 self._publish_stop(msg.data[1], immediate=True)
             else:
+                self._obstacle_stop = False
                 self._emit_cmd(msg.data[0], msg.data[1], msg.data[2],
                                msg.data[3], stop_active=False)
             return
@@ -311,13 +358,18 @@ class ObstacleReactionNode(Node):
                 self._obstacle_stop = True
                 self.get_logger().warn(f'OBSTACLE: dist={d:.2f}m → STOP')
         else:
-            if d is None or d > self._release_dist:
+            lidar_clear = d is None and self._lidar_fresh(now)
+            if (d is not None and d > self._release_dist) or lidar_clear:
                 self._obstacle_stop = False
                 self.get_logger().info(
                     f'OBSTACLE cleared (dist={d if d is not None else -1.0:.2f}m) → RESUME')
 
         if self._obstacle_stop:
-            self._publish_stop(msg.data[1])
+            if self._mnv_preempt_stop and (nudge_possible or opp_possible):
+                self._emit_cmd(msg.data[0], msg.data[1], msg.data[2],
+                               msg.data[3], stop_active=True)
+            else:
+                self._publish_stop(msg.data[1])
         else:
             self._emit_cmd(msg.data[0], msg.data[1], msg.data[2],
                            msg.data[3], stop_active=False)

@@ -13,3 +13,4 @@ can_bridge_node:
 
     publish_tf: false
     command_period_ms: 20
+    command_timeout_ms: 1500

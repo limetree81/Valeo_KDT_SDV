@@ -46,6 +46,9 @@ class EdgeOptimizerNode(Node):
         self._lat = None
 
         self.pub = self.create_publisher(String, "/model_mode", 10)
+        # 부팅 직후 1회 발행: yolo26_detector가 /model_mode를 구독하므로(모드 없이
+        # 시작하지 않게) 초기값을 명시한다. 텔레메트리 도착 전 기본은 heavy(정상).
+        self.pub.publish(String(data="heavy"))
         self.create_subscription(DiagnosticStatus, "/jetson/system", self._on_sys, 10)
         self.create_subscription(
             Float32, self.get_parameter("latency_topic").value, self._on_lat, 10)
@@ -56,7 +59,9 @@ class EdgeOptimizerNode(Node):
 
     def _on_sys(self, msg):
         kv = _kv(msg)
-        for key in ("gpu", "gpu_pct", "GPU", "gpu_usage"):
+        # jetson_telemetry_node가 발행하는 키는 "gpu_percent"다(/jetson/system).
+        # 기존 목록엔 그게 없어 _gpu가 영영 None -> /model_mode 미발행 버그였다.
+        for key in ("gpu_percent", "gpu", "gpu_pct", "GPU", "gpu_usage"):
             if key in kv:
                 try:
                     self._gpu = float(kv[key])

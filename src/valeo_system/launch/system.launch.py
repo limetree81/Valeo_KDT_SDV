@@ -84,6 +84,7 @@ def _setup(context, *args, **kwargs):
             "x_offset": float(s.get("compass_x_offset", 149.5)),
             "y_offset": float(s.get("compass_y_offset", -252.5)),
             "declination_deg": float(s["magnetic_declination_deg"]),
+            "yaw_offset_deg": float(s.get("compass_yaw_offset_deg", 90.0)),
             "frame_id": "imu_link",
         }]))
 
@@ -94,6 +95,10 @@ def _setup(context, *args, **kwargs):
             "can_channel": s["can_channel_invehicle"],
             "can_bitrate": int(s["can_bitrate"]),
             "wheel_track_m": float(s["wheel_track_m"]),
+            # 0x010 명령 watchdog. 미전달 시 노드 기본 200ms가 적용돼, 제어 명령이
+            # 부하로 느려지면 명령 사이를 speed=0으로 메워 stop-go 진동이 난다.
+            # common.yaml can_command_timeout_ms를 실제로 노드에 주입한다.
+            "command_timeout_ms": int(s.get("can_command_timeout_ms", 1000)),
         }]))
 
     # ----- localization: dual EKF (reuse valeo_odom_bridge configs) -------
@@ -260,6 +265,16 @@ def _setup(context, *args, **kwargs):
 
     # ----- off-vehicle telemetry / UI / logging ---------------------------
     nodes.append(Node(
+        package="valeo_can_bridge", executable="datum_node",
+        name="datum_node", output="screen", parameters=[{
+            "datum_mode": "fixed",
+            "datum_lat": float(s["datum_lat"]),
+            "datum_lon": float(s["datum_lon"]),
+            "can_interface": s["can_interface"],
+            "can_channel": s["can_channel_outvehicle"],
+            "can_bitrate": int(s["can_bitrate"]),
+        }]))
+    nodes.append(Node(
         package="valeo_can_bridge", executable="can_uplink_node",
         name="can_uplink_node", output="screen", parameters=[{
             "can_interface": s["can_interface"],
@@ -271,8 +286,6 @@ def _setup(context, *args, **kwargs):
         name="ui_command_node", output="log", parameters=[{
             "can_interface": s["can_interface"],
             "ui_channel": s["can_channel_outvehicle"],
-            "vehicle_channel": s["can_channel_invehicle"]
-                if s["estop_sender"] == "ui_command" else s["can_channel_outvehicle"],
             "can_bitrate": int(s["can_bitrate"]),
         }]))
     nodes.append(Node(

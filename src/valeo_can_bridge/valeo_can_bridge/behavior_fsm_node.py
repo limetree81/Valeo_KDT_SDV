@@ -74,10 +74,18 @@ class OperatingModeFSM:
         self._last_load_tx = None
 
     def _recover_ok(self, gpu, cpu, temp, lat):
-        if None in (gpu, cpu, temp, lat):
-            return False  # cannot confirm recovery without all metrics
-        return (gpu < self.recover_gpu and cpu < self.recover_cpu
-                and temp < self.recover_temp_c and lat < self.recover_lat_ms)
+        # temp(gpu_temp_c)는 /jetson/system에 발행되지 않는다(tegrastats 온도 미가용 →
+        # 항상 None). 그래서 4지표 모두 요구하면 강등 후 복구가 영구 차단되는 데드락이
+        # 된다. temp는 '있으면 가드, 없으면 무시'로 처리한다. gpu/cpu/lat은 발행되므로
+        # 그대로 필수(보수적 복구 유지 — cpu unknown이면 복구 안 함, 단위테스트 의도 보존).
+        if None in (gpu, cpu, lat):
+            return False  # cannot confirm recovery without escalation-grade metrics
+        if not (gpu < self.recover_gpu and cpu < self.recover_cpu
+                and lat < self.recover_lat_ms):
+            return False
+        if temp is not None and temp >= self.recover_temp_c:
+            return False
+        return True
 
     def _cooldown_ok(self, now):
         return self._last_load_tx is None or (now - self._last_load_tx) >= self.cooldown_s
@@ -198,6 +206,10 @@ class BehaviorFsmNode(Node):
         self.declare_parameter("cooldown_s", 3.0)
         self.declare_parameter("scan_timeout_ms", 500.0)    # §3.5.2: /scan 500ms -> stop
         self.declare_parameter("camera_timeout_ms", 200.0)  # §3.5.2: camera 200ms -> LiDAR only
+        # 센서 복귀 디바운스: 센서 ok가 이 시간만큼 안정돼야 floor를 해제한다.
+        # 실패 진입은 즉시(안전), 복귀만 지연 — 프레임이 timeout 경계에서 깜빡일 때
+        # 모드가 STOP/LIDAR_ONLY↔NORMAL로 채터링(실측 1252회/1130s)하던 것을 막는다.
+        self.declare_parameter("sensor_recover_hold_s", 0.5)
         self.declare_parameter("eval_period_s", 0.1)
         self.declare_parameter("camera_topic", "/image_raw")  # 확인 필요: 실제 카메라 토픽명
         self.declare_parameter("dbc_path", "")
@@ -218,6 +230,7 @@ class BehaviorFsmNode(Node):
         self.behavior_fsm = BehaviorFSM()
         self.scan_timeout_s = g("scan_timeout_ms") / 1000.0
         self.camera_timeout_s = g("camera_timeout_ms") / 1000.0
+        self.sensor_recover_hold_s = float(g("sensor_recover_hold_s"))
         self.obstacle_input_timeout_s = float(g("obstacle_input_timeout_s"))
         self.event_log_path = os.path.expanduser(g("event_log_path") or "")
         self._event_log_failed = False
@@ -232,6 +245,8 @@ class BehaviorFsmNode(Node):
         self._lat = None
         self._last_scan_t = None
         self._last_camera_t = None
+        # 센서 복귀 디바운스 상태: key -> {"ok": bool, "ok_since": float|None}
+        self._sensor_state = {}
         self._obstacle_stop_active = None
         self._last_obstacle_t = None
         # 회피 기동 입력 (게이트 판정 + 실행기 진행 상태) — 2026-06-11 연결.
@@ -320,10 +335,33 @@ class BehaviorFsmNode(Node):
             return None  # never received -> unknown (not a failure)
         return (self._now_s() - last_t) <= timeout_s
 
+    def _debounce_recover(self, key, raw_ok, now):
+        """센서 ok에 복귀 디바운스. 실패(False) 진입은 즉시, 복귀(True)는
+        sensor_recover_hold_s 동안 안정돼야 반영 → 경계 깜빡임에 의한 모드 채터링
+        방지. None(미수신)은 그대로 통과한다(미수신은 실패가 아니라 unknown)."""
+        if raw_ok is None:
+            return None
+        st = self._sensor_state.setdefault(key, {"ok": True, "ok_since": None})
+        if not raw_ok:
+            st["ok"] = False
+            st["ok_since"] = None
+            return False
+        if st["ok"]:
+            return True
+        if st["ok_since"] is None:
+            st["ok_since"] = now
+        if now - st["ok_since"] >= self.sensor_recover_hold_s:
+            st["ok"] = True
+            st["ok_since"] = None
+            return True
+        return False  # 복귀 안정화 중 — 아직 실패로 유지(채터링 방지)
+
     def _evaluate(self):
         now = self._now_s()
-        scan_ok = self._sensor_ok(self._last_scan_t, self.scan_timeout_s)
-        camera_ok = self._sensor_ok(self._last_camera_t, self.camera_timeout_s)
+        scan_ok = self._debounce_recover(
+            "scan", self._sensor_ok(self._last_scan_t, self.scan_timeout_s), now)
+        camera_ok = self._debounce_recover(
+            "camera", self._sensor_ok(self._last_camera_t, self.camera_timeout_s), now)
 
         mode, event = self.mode_fsm.update(
             now, gpu=self._gpu, cpu=self._cpu, temp=self._temp, lat=self._lat,

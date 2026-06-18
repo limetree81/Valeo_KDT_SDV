@@ -42,6 +42,7 @@ class CompassNode(Node):
         self.declare_parameter('x_offset', 149.5)        # 하드아이언(캘리브)
         self.declare_parameter('y_offset', -252.5)
         self.declare_parameter('declination_deg', -9.0)  # 대구 자기편차(동편차 +)
+        self.declare_parameter('yaw_offset_deg', 90.0)
         self.declare_parameter('frame_id', 'imu_link')
         self.declare_parameter('publish_rate_hz', 20.0)
         self.declare_parameter('yaw_stddev_deg', 5.0)    # EKF 융합용 yaw 표준편차
@@ -51,6 +52,7 @@ class CompassNode(Node):
         self.x_off = float(self.get_parameter('x_offset').value)
         self.y_off = float(self.get_parameter('y_offset').value)
         self.decl = float(self.get_parameter('declination_deg').value)
+        self.yaw_offset = math.radians(float(self.get_parameter('yaw_offset_deg').value))
         self.frame_id = self.get_parameter('frame_id').value
         rate = float(self.get_parameter('publish_rate_hz').value)
         yaw_std = math.radians(float(self.get_parameter('yaw_stddev_deg').value))
@@ -101,7 +103,8 @@ class CompassNode(Node):
         self.heading_pub.publish(Float32(data=float(heading)))
 
         # 진북 → ENU yaw(East=0, CCW+)
-        enu_yaw = math.radians(90.0 - (heading + self.decl))
+        enu_yaw = math.radians(90.0 - (heading + self.decl)) + self.yaw_offset
+        enu_yaw = math.atan2(math.sin(enu_yaw), math.cos(enu_yaw))
         z, w = yaw_to_quat_zw(enu_yaw)
 
         msg = Imu()

@@ -50,8 +50,9 @@ class HdPathNode(Node):
         # frame origin is the FIXED system datum (QGIS point in the demo area,
         # docs/decisions/2026-06-10_datum-fixed.md), so this offset is
         # -(datum in HD/json ENU coords). 정본은 ~/ros2_ws/config/common.yaml
-        # map_offset_xy — 동기 유지(datum이 바뀌면 오프라인 재계산).
-        self.declare_parameter("map_offset_xy", [-658.3400, -195.8560])
+        # map_offset_xy — 현재 정본은 common.yaml(런치가 주입). 이 기본값은 파라미터
+        # 미주입 시의 폴백이라 정본과 동기 유지한다(datum 바뀌면 오프라인 재계산).
+        self.declare_parameter("map_offset_xy", [-659.0465, -189.6926])
         # Ordered centerline ids to concatenate into the route. Empty -> fallback
         # chaining (best-effort, no topology in the HD file). Default empty.
         # WIP / stub - SIL only, not hardware-verified.
@@ -292,10 +293,40 @@ class HdPathNode(Node):
         if self.goal_xy is None:
             return
 
-        s_goal = geom.project_point(self.route, self.goal_xy[0], self.goal_xy[1])["arclen"]
+        # 목표 station은 ego 앞쪽(s_ego 기준)에서만 투영한다. 전역 최근접으로 잡으면
+        # 멀티링크/루프/평행차선 경로에서 목표가 ego '뒤' 사본에 락온해 경로가
+        # 뒤집히거나 0길이가 될 수 있다(라우트가 멀티링크로 진화 → 실위험). 직선/단일
+        # 링크에선 결과가 전역 투영과 동일하다.
+        s_goal = self._project_goal_forward(self.goal_xy[0], self.goal_xy[1],
+                                            s_min=s_ego - 2.0)
 
         sliced = geom.slice_polyline(self.route, s_ego, s_goal)
         self.path_pub.publish(self._to_path(sliced))
+
+    def _project_goal_forward(self, px, py, s_min):
+        """목표점을 route station >= s_min 구간에서만 최근접 투영한 arclen 반환.
+        전역 최근접(geom.project_point)이 ego 뒤쪽 사본에 락온하는 것을 막는다.
+        앞쪽 후보가 없으면 전역 투영으로 폴백한다(목표가 ego 뒤일 때)."""
+        pts = self.route
+        s = geom.cumulative_arclen(pts)
+        best_d = None
+        best_s = None
+        for i in range(len(pts) - 1):
+            if s[i + 1] < s_min:        # 세그먼트 전체가 s_min 뒤 -> 건너뜀
+                continue
+            ax, ay = pts[i]
+            bx, by = pts[i + 1]
+            dx, dy = bx - ax, by - ay
+            seg2 = dx * dx + dy * dy
+            t = 0.0 if seg2 == 0.0 else max(0.0, min(1.0, ((px - ax) * dx + (py - ay) * dy) / seg2))
+            cx, cy = ax + t * dx, ay + t * dy
+            d = ((px - cx) ** 2 + (py - cy) ** 2) ** 0.5
+            if best_d is None or d < best_d:
+                best_d = d
+                best_s = s[i] + t * (seg2 ** 0.5)
+        if best_s is None:
+            return geom.project_point(pts, px, py)["arclen"]
+        return best_s
 
     def _to_path(self, points):
         path = Path()

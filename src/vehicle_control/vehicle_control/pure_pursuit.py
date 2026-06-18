@@ -111,6 +111,13 @@ def pursuit_curvature(ex, ey, eyaw, tx, ty, ld):
 
     alpha is the angle of the target in the ego body frame. Returns
     ``(kappa, alpha)``. Positive kappa = left turn. ld must be > 0.
+
+    NOTE(2026-06-18): 분모를 '실제 현(chord) 거리'로 바꾸는 게 교과서적이지만,
+    타깃이 매우 가까울 때(현거리≈0, 예: select_forward_target의 5cm 전방 폴백)
+    kappa가 폭발해 불안정해진다. ``ld`` 분모는 곡률을 lookahead 규모로 묶어
+    안정화하는 의도된 장치다. 통합테스트(SIL)가 현재 별개 사유(goal-gating vs
+    route_link_ids)로 red라 변경을 검증할 수 없어 그대로 둔다. 바꾸려면
+    max(chord, 하한) 형태로 하한을 두고 goal-driven SIL로 검증할 것.
     """
     dx, dy = tx - ex, ty - ey
     local_x = math.cos(eyaw) * dx + math.sin(eyaw) * dy

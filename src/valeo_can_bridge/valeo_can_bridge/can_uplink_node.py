@@ -96,6 +96,7 @@ class CanUplinkNode(Node):
 
         # Cached latest inputs (None / empty = no data received yet).
         self._vehicle_speed_mps = None
+        self._steering_cmd_deg = None       # /path_tracker/cmd data[1] (deg, -=left)
         self._infer_latency_ms = None
         self._last_class_id = None
         self._detection_distance_m = None   # float, meters
@@ -142,6 +143,9 @@ class CanUplinkNode(Node):
             }
 
         self.create_subscription(Odometry, "/wheel/odom", self._on_wheel_odom, 10)
+        # 조향 명령(0x010 송신값과 동일 소스)을 0x101 Steering_Angle로 그대로 중계.
+        self.create_subscription(Float32MultiArray, "/path_tracker/cmd",
+                                 self._on_path_tracker_cmd, 10)
         self.create_subscription(Float32, "/system_metrics", self._on_system_metrics, 10)
         self.create_subscription(Float32MultiArray, "/detections", self._on_detections, 10)
         self.create_subscription(PointCloud2, "/lidar_obstacles", self._on_lidar_obstacles, 10)
@@ -234,6 +238,12 @@ class CanUplinkNode(Node):
         q = msg.pose.orientation
         self._ego_pose = (p.x, p.y, _quat_to_yaw_deg(q.x, q.y, q.z, q.w))
 
+    def _on_path_tracker_cmd(self, msg: Float32MultiArray):
+        # layout: [speed_mmps, steering_deg, driving_state, control_flag]
+        # steering_deg는 차량/CAN 규약(음수=좌, 양수=우). 0x101 Steering_Angle로 중계.
+        if len(msg.data) >= 2:
+            self._steering_cmd_deg = float(msg.data[1])
+
     def _on_route_progress(self, msg: Float32):
         self._route_progress_m = msg.data
 
@@ -281,7 +291,10 @@ class CanUplinkNode(Node):
         sig = self.codec.zeros("Vehicle_Status")
         sig["Vehicle_Speed"] = float(self._vehicle_speed_mps)
         sig["Yolo_Mode"] = self._YOLO_MODE_MAP.get(self._yolo_mode, 0)
-        return sig  # Steering_Angle/Driving_State/Control_Enable: no data (0)
+        if self._steering_cmd_deg is not None:
+            # DBC Steering_Angle 스케일 0.1° — codec이 인코딩하므로 deg 원값을 넣는다.
+            sig["Steering_Angle"] = self._steering_cmd_deg
+        return sig  # Driving_State/Control_Enable: no data (0)
 
     def _build_realtime_kpi(self):
         sysd = self._jetson_system

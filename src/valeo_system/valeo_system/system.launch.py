@@ -85,6 +85,10 @@ def _setup(context, *args, **kwargs):
             "can_channel": s["can_channel_invehicle"],
             "can_bitrate": int(s["can_bitrate"]),
             "wheel_track_m": float(s["wheel_track_m"]),
+            "wheel_circumference_m": float(s["wheel_circumference_m"]),
+            "left_count_per_wheel_rev": float(s["left_count_per_wheel_rev"]),
+            "right_count_per_wheel_rev": float(s["right_count_per_wheel_rev"]),
+            "command_timeout_ms": int(s.get("can_command_timeout_ms", 1000)),
             "prefer_gps_heading": bool(s["prefer_gps_heading"]),
             "gps_heading_timeout_ms": float(s["gps_heading_timeout_ms"]),
             "gps_heading_speed_threshold_mps": float(s["gps_heading_speed_threshold_mps"]),
@@ -254,8 +258,6 @@ def _setup(context, *args, **kwargs):
         name="ui_command_node", output="log", parameters=[{
             "can_interface": s["can_interface"],
             "ui_channel": s["can_channel_outvehicle"],
-            "vehicle_channel": s["can_channel_invehicle"]
-                if s["estop_sender"] == "ui_command" else s["can_channel_outvehicle"],
             "can_bitrate": int(s["can_bitrate"]),
         }]))
     nodes.append(Node(

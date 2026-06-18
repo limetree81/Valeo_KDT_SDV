@@ -74,7 +74,7 @@ def test_fresh_command_is_held_over(node):
 
 
 def test_stale_command_emits_stop(node):
-    """When the upstream is older than the timeout, a speed-0 stop goes out."""
+    """When the upstream is older than the timeout, a speed-0 stop state goes out."""
     node._last_cmd = (500, 1500, 2, 0)
     node._last_cmd_time = node.get_clock().now() - Duration(seconds=1.0)
 
@@ -83,6 +83,45 @@ def test_stale_command_emits_stop(node):
     assert len(node.bus.sent) == 1, "a stop frame must still be transmitted"
     decoded = decode_0x010(bytes(node.bus.sent[0].data))
     assert decoded["speed_mmps"] == 0, "stale upstream must command speed 0"
+    assert decoded["steering_x100"] == 0, "stale upstream must release steering to center"
+    assert decoded["state"] == 4, "stale upstream must emit stop state"
+    assert decoded["state"] == 4, "stale upstream must publish Stop state"
+
+
+def test_estop_latch_emits_estop_without_prior_command(node):
+    node._estop_latched = True
+
+    node.tx_timer_callback()
+
+    assert len(node.bus.sent) == 1
+    decoded = decode_0x010(bytes(node.bus.sent[0].data))
+    assert decoded["speed_mmps"] == 0
+    assert decoded["steering_x100"] == 0
+    assert decoded["state"] == 4
+    assert decoded["flag"] == 255
+
+
+def test_estop_latch_overrides_fresh_command(node):
+    node._last_cmd = (500, 1500, 2, 0)
+    node._last_cmd_time = node.get_clock().now()
+    node._estop_latched = True
+
+    node.tx_timer_callback()
+
+    decoded = decode_0x010(bytes(node.bus.sent[0].data))
+    assert decoded["speed_mmps"] == 0
+    assert decoded["steering_x100"] == 0
+    assert decoded["state"] == 4
+    assert decoded["flag"] == 255
+
+
+def test_estop_latch_can_be_cleared_by_rearm_request(node):
+    from std_msgs.msg import Bool
+
+    node._estop_latched = True
+    node.estop_callback(Bool(data=False))
+
+    assert node._estop_latched is False
 
 
 def test_no_command_sends_nothing(node):

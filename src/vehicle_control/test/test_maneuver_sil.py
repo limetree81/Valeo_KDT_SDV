@@ -122,10 +122,10 @@ def _run_scenario(obstacle_pts, steps=1600):
 
     _orig_gate_stop = gate._publish_stop
 
-    def _count_bubble(steer, label=None):
+    def _count_bubble(steer, *args, **kwargs):
         if gate._behavior in ("NUDGE", "OVERTAKE", "RESUME") and gate._bubble_hit:
             bubble_stops["n"] += 1
-        _orig_gate_stop(steer, label)
+        _orig_gate_stop(steer, *args, **kwargs)
     gate._publish_stop = _count_bubble
 
     sim.ego_pub.publish = lambda m: bus.__setitem__("ego", m)

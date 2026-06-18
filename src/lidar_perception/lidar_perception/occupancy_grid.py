@@ -68,6 +68,9 @@ class LogOddsGrid:
         self.l_free = float(l_free)
         self.clip = float(clip)
         self.grid = np.zeros((self.size_cells, self.size_cells), dtype=float)
+        # 관측된 셀 마스크: log-odds가 우연히 0.0으로 합산돼도(균형 free/occupied)
+        # 미관측(unknown)으로 오분류하지 않도록, 실제 관측 여부를 따로 기록한다.
+        self.touched = np.zeros((self.size_cells, self.size_cells), dtype=bool)
 
     def world_to_cell(self, x, y):
         col = int((x - self.origin_m) / self.resolution)
@@ -81,6 +84,7 @@ class LogOddsGrid:
         v = self.grid[row, col] + delta
         # clip to [-clip, +clip] (docs §3.4.4)
         self.grid[row, col] = max(-self.clip, min(self.clip, v))
+        self.touched[row, col] = True
 
     def integrate_scan(self, points_xy, sensor_xy=(0.0, 0.0)):
         """Ray-cast each beam: cells before the endpoint -> free, endpoint -> occupied.
@@ -107,5 +111,5 @@ class LogOddsGrid:
         """
         p = 1.0 - 1.0 / (1.0 + np.exp(self.grid))   # log-odds -> probability
         occ = np.round(p * 100.0).astype(np.int8)
-        occ[self.grid == 0.0] = -1                   # never observed -> unknown
+        occ[~self.touched] = -1                      # never observed -> unknown
         return occ

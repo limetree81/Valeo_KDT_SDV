@@ -29,7 +29,7 @@ shared:
   # [모드분리] sim/hw 표식 — 실제 값은 sim.yaml/hw.yaml 이 덮어쓴다(여기는 베이스 기본값).
   #   sim : SIL — sil_vehicle_sim이 /ego_pose를 만드는 소프트웨어 루프(하드웨어 불요).
   #   hw  : 실차 — 실제 LiDAR/카메라/CAN/GPS 사용.
-  run_mode: sim
+  run_mode: hw
 
   # ---------------------------------------------------------------------------
   # 2. 차량 제원  (아커만 조향 유아용 전동차)
@@ -42,11 +42,14 @@ shared:
   max_steer_deg: 11.0
   # [실측] 윤거(좌우 바퀴 거리). can_bridge_node 오도메트리 yaw 계산용.
   #   전륜 윤거 0.48 m, 후륜 윤거 0.50 m(실측). 후륜 인코더 오도메트리 기준이라 0.50 m를 쓴다.
-  wheel_track_m: 0.50
+  wheel_track_m: 0.495
+  wheel_circumference_m: 0.701
+  left_count_per_wheel_rev: 6746.0
+  right_count_per_wheel_rev: 6633.0
   # [환경] 운용 속도(목표). docs/00_project-overview: 3~5 km/h. 보수적 하단 3 km/h.
   target_speed_mps: 0.833      # 3.0 km/h
   # 목적지 정지 반경(m). docs 수치 없음 — 저속 정지 허용오차. [확인필요]
-  goal_radius_m: 0.3
+  goal_radius_m: 1
   # 목적지 접근 감속 램프: slow_radius 안에서 잔여거리 비례 감속, min_speed 하한.
   #   docs 수치 없음 — [확인필요] 실차 정지 품질 보고 튜닝. 정지는 goal_radius 컷이 담당.
   pp_slow_radius_m: 2.0
@@ -83,8 +86,8 @@ shared:
   maneuver_overtake_offset_m: 1.0     # OVERTAKE(반대 차로) 오프셋 — 코스 차로폭 확인 전 가정
   maneuver_ramp_m: 2.5                # 오프셋 코사인 램프 길이
   maneuver_clear_after_m: 1.0         # 장애물 지나 오프셋 유지 거리
-  maneuver_nudge_range_m: 5.0         # nudge 측방 회랑 검사 전방 범위
-  maneuver_overtake_range_m: 8.0      # overtake 회랑 검사 범위(마주오는 차로라 길게)
+  maneuver_nudge_range_m: 8.0         # nudge 측방 회랑 검사 전방 범위
+  maneuver_overtake_range_m: 12.0     # overtake 회랑 검사 범위(마주오는 차로라 길게)
   maneuver_bubble_long_m: 0.6         # 기동 중 비상 버블(전방 박스) 길이
   maneuver_bubble_half_m: 0.30        # 버블 반폭(차폭 절반 0.275m + 여유)
   maneuver_min_trigger_dist_m: 1.5    # 장애물이 이보다 가까우면 기동 불가(정지-대기)
@@ -93,7 +96,7 @@ shared:
   # 3. CAN 버스
   # ---------------------------------------------------------------------------
   # [모드분리][환경] python-can 인터페이스. sim.yaml=virtual / hw.yaml=socketcan 으로 덮어씀.
-  can_interface: virtual
+  can_interface: socketcan
   # [환경] 모든 CAN은 단일 CANable 버스 can1을 공유한다. can0은 사용하지 않는다.
   #   아래 두 키는 '프레임 그룹' 구분용 라벨일 뿐, 물리 채널은 둘 다 can1이다.
   #   차내 프레임(0x010 제어, 0x020/0x021 피드백) — can1.
@@ -102,11 +105,15 @@ shared:
   can_channel_outvehicle: can1
   # [문서고정] 500 kbps (docs/03_architecture, 02_can-interface).
   can_bitrate: 500000
-  # [결정] 0x010 E-Stop 송신자 = ui_command. UI E-Stop 요청(0x200 Estop_Command)을
-  #   0x010 Control_Flag=255로 변환 송신하고, can_bridge는 정상 제어 0x010만 송신(역할 분리).
+  # Jetson 내부 /path_tracker/cmd 갱신 watchdog. RViz/YOLO 부하 중 200ms 기본값은
+  # 정상 제어 프레임 사이에 speed=0 holdover를 끼워 넣어 stop/go 진동을 만들 수 있다.
+  # 실차 안전상 마지막 명령을 오래 끌고 가지 않도록 임시 1.5s로 재검증한다.
+  can_command_timeout_ms: 1500
+  # [결정] 0x010 단일 송신자 = can_bridge. UI E-Stop 요청(0x200 Estop_Command)은
+  #   ui_command_node가 /ui/estop_request로 올리고, can_bridge가 latch 후 0x010으로 송신한다.
   #   DBC 2026-06-12 업데이트로 Command_Id=4는 Reserved화 → E-Stop 요청은 Estop_Command 단일 경로.
-  #   DBC↔코드(ui_command_node) 정합 확인됨.
-  estop_sender: ui_command
+  #   DBC↔코드(ui_command_node/can_bridge_node) 정합 확인됨.
+  estop_sender: can_bridge
 
   # ---------------------------------------------------------------------------
   # 4. 위치 추정 (robot_localization 이중 EKF + GPS ENU)
@@ -137,11 +144,13 @@ shared:
   gps_heading_max_accuracy_deg: 25.0
   # [확인필요] 대구 지역 자기편차. pivot 문서 "약 9°W 내외". 부호·정밀값 확정 필요.
   magnetic_declination_deg: -9.0
-  # 지자기 나침반(compass_node, QMC5883L) 하드아이언 오프셋 [캘리브 2026-06-16,
-  #   tools/mag_calibrate.py 회전 수집, 비율1.06]. 변환 atan2(-X',-Y'). /imu/mag(yaw) 발행.
-  #   ★ EKF 절대 yaw 소스로 융합 — 프레임/부호 실차 미검증(GPS course와 대조 필요).
-  compass_x_offset: 149.5
-  compass_y_offset: -252.5
+  # 지자기 나침반(compass_node, QMC5883L) 하드아이언 오프셋 [재캘리 2026-06-17 실차,
+  #   ~/qmc_raw_cal.py 360° 회전 수집 n=1191. X[-832,737] Y[-1037,470], soft-iron 비율 sy/sx=0.96(무시).
+  #   이전값 149.5는 X가 197 틀어져 방향별 헤딩오차 4.5~38° 유발 → 교체].
+  #   변환 atan2(-X',-Y'). /imu/mag(yaw) 발행. EKF global 절대 yaw 소스로 융합.
+  #   실차 검증(2026-06-17): 폰나침반 대비 ego 오차 +3.9~+6.5° 균일(폰오차 ±10° 내). 부호/축 정상.
+  compass_x_offset: -47.5
+  compass_y_offset: -283.5
   # [문서고정] ENU 규약 yaw 오프셋 π/2 (navigation-pivot).
   yaw_offset_enu_rad: 1.5708
   # [결정고정] 시스템 datum(0x108) = 구역 QGIS 점, 고정 상수. 첫-fix 방식 아님.
@@ -210,9 +219,9 @@ shared:
   # 차선 추종을 제어에 반영할지(pure_pursuit). 배선 ARM — true지만 gain=0이라
   #   조향 권한 0. 실차에서 gain을 ros2 param set으로 서서히 올려 라이브 튜닝한다.
   use_lane_correction: true
-  # 횡방향 제어 게인(rad per m) — pure_pursuit 소비. [확인필요] 실차 튜닝값.
-  #   부호 확정: 양수 = 우드리프트(lane_dev>0) 시 좌조향 복귀(중앙으로). 0=무효(현재).
-  lane_correction_gain: 0.0
+  # 횡방향 제어 게인(rad per m) — pure_pursuit 소비. [확인필요] 실차 튜닝 시작값.
+  #   부호 확정: 양수 = 우드리프트(lane_dev>0) 시 좌조향 복귀(중앙으로).
+  lane_correction_gain: 0.9
   # 차선값 staleness 타임아웃(s) — 이 시간 새 /lane/center_deviation이 없으면 보정 해제.
   #   드롭아웃 중 낡은 편차로 계속 조향하는 것 방지. [확인필요] 실차 발행률 보고 조정.
   lane_dev_timeout_s: 0.5
@@ -255,6 +264,10 @@ shared:
   # [환경] CSV 출력 디렉터리.
   kpi_log_dir: ~/valeo_kpi_logs
   kpi_log_period_s: 0.5
+  # rosbag2 전체 녹화. launch에서 고대역 원시 토픽(image_raw/scan 등)은 제외한다.
+  rosbag_record: false
+  # /debug UDP 브리지 동시 실행. 필요 없으면 false.
+  rosbag_record_debug_bridge: false
   # 후방 모니터 UDP 포트 (docs/03: 9003). [환경]
   rear_monitor_udp_port: 9003
 

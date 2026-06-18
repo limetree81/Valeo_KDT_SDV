@@ -25,6 +25,7 @@ import os
 import can
 import pytest
 import rclpy
+from geometry_msgs.msg import PoseStamped
 from std_msgs.msg import Float32, Float32MultiArray
 
 from valeo_can_bridge.can_codec import CanCodec
@@ -83,6 +84,12 @@ def test_full_sil_loop_local_frame_and_can():
     up.bus = can.interface.Bus(interface="virtual", channel=CHANNEL,
                                receive_own_messages=False)
     rx = can.interface.Bus(interface="virtual", channel=CHANNEL)
+
+    goal = PoseStamped()
+    goal.pose.position.x = float(hd.route[-1][0])
+    goal.pose.position.y = float(hd.route[-1][1])
+    hd._on_goal(goal)
+    ctl._on_goal(goal)
 
     # hand-wire publishes -> a shared dict (deterministic, no DDS)
     b = {}

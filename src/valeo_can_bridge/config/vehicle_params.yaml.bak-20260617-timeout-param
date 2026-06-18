@@ -1,0 +1,15 @@
+can_bridge_node:
+  ros__parameters:
+    can_channel: can1
+    can_bitrate: 500000
+    odom_frame_id: odom
+    base_frame_id: base_link
+    imu_frame_id: base_link
+
+    wheel_circumference_m: 0.763
+    left_count_per_wheel_rev: 6746.0
+    right_count_per_wheel_rev: 6633.0
+    wheel_track_m: 0.501
+
+    publish_tf: false
+    command_period_ms: 20

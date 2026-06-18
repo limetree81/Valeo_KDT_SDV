@@ -148,6 +148,23 @@ def test_maneuver_flags_true_when_side_corridors_clear(node):
     assert node._nudges[-1] is True and node._opps[-1] is True
 
 
+def test_maneuver_flags_publish_without_raw_cmd(node):
+    # cmd_raw가 잠깐 멈춰도 FSM의 회피 가능 입력은 timer 경로로 유지돼야 한다.
+    node._on_detection(_det(10.0))
+    node._on_lidar(_cloud([(2.0, -0.2)]))
+    node._tick_maneuver_flags()
+    assert node._nudges[-1] is True and node._opps[-1] is True
+
+
+def test_maneuver_preempts_stop_when_side_corridor_clear(node):
+    # stop 거리 안이지만 회피 가능하면 final cmd는 먼저 0으로 덮지 않고 FSM 트리거만 올린다.
+    node._on_detection(_det(10.0))
+    node._on_lidar(_cloud([(1.8, -0.2)]))
+    node._on_cmd(_cmd())
+    assert node._stops[-1] is True
+    assert node._cmds[-1][0] == 833.0 and node._cmds[-1][2] == 2.0
+
+
 def test_maneuver_flags_false_when_side_occupied(node):
     # 벽이 좌측으로 y=+1.0까지 이어짐 -> nudge 회랑(0.15~1.05)과 overtake
     # 회랑(0.55~1.45) 둘 다 점유
@@ -164,12 +181,42 @@ def test_maneuver_flags_false_without_lidar(node):
     assert node._nudges[-1] is False and node._opps[-1] is False
 
 
+def test_yolo_angle_blocks_occupied_side_corridor(node):
+    # YOLO가 좌측 회피 회랑(y~=0.6m)에 객체를 본 경우 LiDAR clear만으로 회피하지 않는다.
+    det = _det(2.0)
+    det.data[2] = 17.5
+    node._on_detection(det)
+    node._on_lidar(_cloud([(2.0, -0.2)]))
+    node._on_cmd(_cmd())
+    assert node._nudges[-1] is False and node._opps[-1] is False
+
+
 def test_maneuver_flags_false_when_too_close(node):
     # 1.0m < min_trigger(1.5m): 조향한계상 비킬 거리 부족 -> 기동 불가
     node._on_detection(_det(10.0))
     node._on_lidar(_cloud([(1.0, 0.0)]))
     node._on_cmd(_cmd())
     assert node._nudges[-1] is False and node._opps[-1] is False
+
+
+def test_obstacle_stop_releases_on_fresh_empty_lidar(node):
+    node._on_lidar(_cloud([(1.0, 0.0)]))
+    node._on_cmd(_cmd())
+    assert node._stops[-1] is True
+    node._on_lidar(_cloud([]))
+    node._on_cmd(_cmd())
+    assert node._stops[-1] is False
+    assert node._cmds[-1][0] == 833.0
+
+
+def test_obstacle_stop_holds_when_perception_stale(node):
+    node._on_lidar(_cloud([(1.0, 0.0)]))
+    node._on_cmd(_cmd())
+    assert node._stops[-1] is True
+    node._fake_t["t"] += 2.0
+    node._on_cmd(_cmd())
+    assert node._stops[-1] is True
+    assert node._cmds[-1][0] == 0.0
 
 
 def test_maneuver_mode_uses_bubble_not_corridor(node):
