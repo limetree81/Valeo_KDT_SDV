@@ -34,7 +34,11 @@ def _setup(context, *args, **kwargs):
             "map_offset_xy": [float(v) for v in s["map_offset_xy"]],
             "dynamic_routing": bool(s.get("dynamic_routing", False)),
             "lane_change_penalty_m": float(s.get("lane_change_penalty_m", 8.0)),
+            "start_heading_max_error_deg": float(s.get("start_heading_max_error_deg", 90.0)),
             "goal_radius": float(s["goal_radius_m"]),
+            "use_station_dr": bool(s.get("use_station_dr", True)),
+            "station_reset_slew_frames": int(s.get("station_reset_slew_frames", 10)),
+            "landmark_match_window_m": float(s.get("landmark_match_window_m", 8.0)),
         }
         # 빈 route_link_ids는 ros2 launch 타입 추론 실패 -> 비면 생략(노드 기본값).
         rids = [int(v) for v in s["route_link_ids"]]
@@ -55,6 +59,8 @@ def _setup(context, *args, **kwargs):
         name="pure_pursuit_node", output="screen", parameters=[{
             "wheelbase_m": float(s["wheelbase_m"]),
             "max_steer_deg": float(s["max_steer_deg"]),
+            "max_steer_left_deg": float(s.get("max_steer_left_deg", s["max_steer_deg"])),
+            "max_steer_right_deg": float(s.get("max_steer_right_deg", s["max_steer_deg"])),
             "target_speed_mps": float(s["target_speed_mps"]),
             "goal_radius": float(s["goal_radius_m"]),
             "slow_radius_m": float(s["pp_slow_radius_m"]),
@@ -64,8 +70,12 @@ def _setup(context, *args, **kwargs):
             "cte_kd": float(s["pp_cte_kd"]),
             "lookahead_min": float(s["pp_lookahead_min_m"]),
             "lookahead_max": float(s["pp_lookahead_max_m"]),
-            "use_lane_correction": bool(s["use_lane_correction"]),
-            "lane_correction_gain": float(s["lane_correction_gain"]),
+            "heading_gain": float(s.get("pp_heading_gain", 0.0)),
+            "lane_follow_enable": bool(s.get("lane_follow_enable", False)),
+            "lane_dev_sign": float(s.get("lane_dev_sign", 1.0)),
+            "lane_offset_max_m": float(s.get("lane_offset_max_m", 1.0)),
+            "lane_offset_alpha": float(s.get("lane_offset_alpha", 0.2)),
+            "lane_gap_warn_s": float(s.get("lane_gap_warn_s", 1.5)),
             "lane_dev_timeout_s": float(s["lane_dev_timeout_s"]),
             "maneuver_side": s["maneuver_side"],
             "maneuver_nudge_offset_m": float(s["maneuver_nudge_offset_m"]),
@@ -93,6 +103,7 @@ def _setup(context, *args, **kwargs):
             "maneuver_overtake_range_m": float(s["maneuver_overtake_range_m"]),
             "maneuver_bubble_long_m": float(s["maneuver_bubble_long_m"]),
             "maneuver_bubble_half_m": float(s["maneuver_bubble_half_m"]),
+            "maneuver_trigger_distance_m": float(s["maneuver_trigger_distance_m"]),
             "maneuver_min_trigger_dist_m": float(s["maneuver_min_trigger_dist_m"]),
         }]))
 
@@ -115,8 +126,7 @@ def _setup(context, *args, **kwargs):
             "can_channel": s["can_channel_outvehicle"],
             "can_bitrate": int(s["can_bitrate"]),
         }],
-        remappings=[("/detections", "/perception/detections_int"),
-                    ("/system_metrics", "/perception/inference_latency_ms")]))
+        remappings=[("/system_metrics", "/perception/inference_latency_ms")]))
 
     nodes.append(Node(
         package="valeo_can_bridge", executable="ui_command_node",
@@ -171,6 +181,15 @@ def _setup(context, *args, **kwargs):
             "hold_timeout_ms": float(s["lane_hold_timeout_ms"]),
             "max_lateral_speed_mmps": float(s["lane_max_lateral_speed_mmps"]),
             "center_offset_m": float(s["lane_center_offset_m"]),
+        }]))
+    # 랜드마크 UDP 브리지(/landmark/pass). SIL엔 Pi UDP가 없어 idle이나 배선 유지(실 패킷
+    # 주입으로 SIL에서 station 리셋 테스트 가능). hd_path가 /landmark/pass를 구독한다.
+    nodes.append(Node(
+        package="valeo_system", executable="landmark_udp_node",
+        name="landmark_udp_node", output="log", parameters=[{
+            "udp_ports": [int(p) for p in s.get("landmark_udp_ports", [9011, 9012])],
+            "min_conf": int(s.get("landmark_min_conf", 60)),
+            "debounce_s": float(s.get("landmark_debounce_s", 1.0)),
         }]))
 
     nodes.append(Node(

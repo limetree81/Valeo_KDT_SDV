@@ -16,7 +16,9 @@ from nav_msgs.msg import Path
 from std_msgs.msg import Bool
 
 from vehicle_control import pure_pursuit as pp
-from vehicle_control.pure_pursuit_node import PurePursuitNode, select_forward_target
+from vehicle_control.pure_pursuit_node import (
+    PurePursuitNode, select_forward_target, heading_error, lateral_lane_offset,
+)
 
 
 @pytest.fixture(scope="module", autouse=True)
@@ -286,3 +288,53 @@ def test_moving_window_path_republish_is_deferred_during_maneuver(node):
     assert node._mnv is None
     assert node._pending_base_path is None
     assert node._base_path[0] == (1.0, 0.0)
+
+
+# --- new lateral terms: sign locks (item 2 lane-follow, item 7 heading) -------
+def test_heading_error_sign_left_is_positive():
+    # 경로가 현재 헤딩보다 좌측(+30°)으로 향함 -> heading_error>0 (좌 = 내부조향 + 방향).
+    assert heading_error(math.radians(30), 0.0) > 0
+    assert heading_error(math.radians(-30), 0.0) < 0
+    assert abs(heading_error(0.0, 0.0)) < 1e-9
+    # wrap: +170° 헤딩에서 -170° 경로접선 -> 실제 차이는 +20°(좌), 부호 유지.
+    assert heading_error(math.radians(-170), math.radians(170)) > 0
+
+
+def test_lateral_lane_offset_right_drift_shifts_target_left():
+    # 실차확정 부호: 우드리프트 -> lane_dev<0, lane_dev_sign=+1 -> 타깃을 좌법선 +(좌)로.
+    off = lateral_lane_offset(-0.4, 1.0, 0.0, 1.0, 1.0)
+    assert off > 0    # 좌로 시프트 -> PP 좌조향 -> 우드리프트 교정(음의 피드백)
+    assert lateral_lane_offset(0.4, 1.0, 0.0, 1.0, 1.0) < 0   # 좌드리프트면 반대
+
+
+def test_lateral_lane_offset_clamp_and_lowpass():
+    assert lateral_lane_offset(-10.0, 1.0, 0.0, 1.0, 0.5) == pytest.approx(0.5)  # 클램프
+    assert lateral_lane_offset(-1.0, 1.0, 0.0, 0.2, 1.0) == pytest.approx(0.2)   # 1스텝=20%
+
+
+def test_lane_follow_right_drift_commands_left_steer(node):
+    # 통합 부호: 우드리프트(lane_dev<0) -> 명령 조향 음수(좌). command_steer_deg = -delta.
+    node.lane_follow_enable = True
+    node.lane_dev_sign = 1.0
+    node.lane_offset_alpha = 1.0
+    node.lane_offset_max_m = 1.0
+    node.lane_dev = -0.4
+    node._last_lane_time = node.get_clock().now()
+    node._on_path(_straight_path())
+    node._on_ego(_ego(2.0, 0.0, 0.0))
+    node._tick()
+    assert node._sent, "command expected"
+    steer_deg = node._sent[-1][1]
+    assert steer_deg < 0, "우드리프트 -> 좌조향(명령 음수) 기대, got %.3f" % steer_deg
+
+
+def test_lane_follow_offset_decays_when_stale(node):
+    # 차선 끊김: 보정량이 0으로 감쇠해야 한다(낡은 횡바이어스 유지 금지, item 8).
+    node.lane_follow_enable = True
+    node._lane_offset = 0.5
+    node.lane_offset_alpha = 0.5
+    node.lane_dev = None              # 신선한 차선 없음
+    node._on_path(_straight_path())
+    node._on_ego(_ego(2.0, 0.0, 0.0))
+    node._tick()
+    assert abs(node._lane_offset) < 0.5   # 감쇠

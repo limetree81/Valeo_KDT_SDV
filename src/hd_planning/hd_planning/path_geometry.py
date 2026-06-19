@@ -108,6 +108,42 @@ def project_point(points, px, py):
     return best
 
 
+def project_point_window(points, px, py, s_lo, s_hi):
+    """Nearest projection of ``(px, py)`` restricted to a local arc-length window.
+
+    Same return shape as :func:`project_point`, but only segments overlapping the
+    station window ``[s_lo, s_hi]`` are considered. This keeps map-matching LOCAL
+    (read-only): under GPS noise the global nearest point can jump to a parallel or
+    oncoming lane, or backwards onto an earlier loop of a multi-link route; a window
+    around the last known station prevents that. Falls back to the global nearest
+    when no segment overlaps the window (degenerate/empty window, or first match).
+    """
+    if len(points) < 2:
+        return project_point(points, px, py)
+    s = cumulative_arclen(points)
+    best = None
+    for i in range(len(points) - 1):
+        if s[i + 1] < s_lo or s[i] > s_hi:   # segment fully outside the window
+            continue
+        ax, ay = points[i]
+        bx, by = points[i + 1]
+        dx, dy = bx - ax, by - ay
+        seg2 = dx * dx + dy * dy
+        if seg2 == 0.0:
+            t = 0.0
+        else:
+            t = ((px - ax) * dx + (py - ay) * dy) / seg2
+            t = max(0.0, min(1.0, t))
+        cx, cy = ax + t * dx, ay + t * dy
+        d = math.hypot(px - cx, py - cy)
+        if best is None or d < best["dist"]:
+            best = {"point": (cx, cy), "seg": i, "t": t,
+                    "arclen": s[i] + t * math.sqrt(seg2), "dist": d}
+    if best is None:
+        return project_point(points, px, py)
+    return best
+
+
 def slice_polyline(points, s0, s1):
     """Sub-polyline between arc-length stations ``s0`` and ``s1`` (clamped).
 

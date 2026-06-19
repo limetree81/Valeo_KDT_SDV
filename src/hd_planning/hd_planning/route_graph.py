@@ -23,6 +23,7 @@ Two adjacency modes:
 """
 
 import heapq
+import math
 
 from . import path_geometry as geom
 
@@ -30,6 +31,21 @@ from . import path_geometry as geom
 def _junction(p, eps):
     """Quantise an endpoint to a junction-cluster key (grid of ``eps`` metres)."""
     return (round(p[0] / eps), round(p[1] / eps))
+
+
+def _wrap_pi(a):
+    while a > math.pi:
+        a -= 2.0 * math.pi
+    while a < -math.pi:
+        a += 2.0 * math.pi
+    return a
+
+
+def _heading_at_projection(points, proj):
+    seg = max(0, min(int(proj["seg"]), len(points) - 2))
+    ax, ay = points[seg]
+    bx, by = points[seg + 1]
+    return math.atan2(by - ay, bx - ax)
 
 
 def build_link_graph(links, eps=1.0):
@@ -86,22 +102,31 @@ def build_directed_graph(topology, lane_adjacency=None):
     return adj
 
 
-def nearest_link(links, pt):
+def nearest_link(links, pt, heading_rad=None, max_heading_error_rad=None):
     """Id of the link whose polyline passes closest to ``pt`` (perp distance)."""
     best_id, best_d = None, None
+    heading_filtered = heading_rad is not None and max_heading_error_rad is not None
     for lid, pts in links.items():
         if len(pts) < 2:
             continue
-        d = geom.project_point(pts, pt[0], pt[1])["dist"]
+        proj = geom.project_point(pts, pt[0], pt[1])
+        if heading_filtered:
+            lane_heading = _heading_at_projection(pts, proj)
+            if abs(_wrap_pi(heading_rad - lane_heading)) > max_heading_error_rad:
+                continue
+        d = proj["dist"]
         if best_d is None or d < best_d:
             best_id, best_d = lid, d
     if best_id is None:
+        if heading_filtered:
+            raise ValueError("no usable links to snap to after heading gate")
         raise ValueError("no usable links to snap to")
     return best_id
 
 
 def route_link_ids(links, ego_xy, goal_xy, eps=1.0, topology=None,
-                   lane_adjacency=None, lane_penalty=0.0):
+                   lane_adjacency=None, lane_penalty=0.0,
+                   start_heading_rad=None, start_max_heading_error_rad=None):
     """Ordered link ids from the link nearest ``ego`` to the link nearest ``goal``.
 
     Dijkstra over the link graph, edge weight = the entered link's length. When
@@ -113,7 +138,11 @@ def route_link_ids(links, ego_xy, goal_xy, eps=1.0, topology=None,
     edges and are never penalised). Raises ``ValueError`` if ``goal``'s link is
     unreachable from ``ego``'s link (disconnected, or no legal directed path).
     """
-    start = nearest_link(links, ego_xy)
+    start = nearest_link(
+        links, ego_xy,
+        heading_rad=start_heading_rad,
+        max_heading_error_rad=start_max_heading_error_rad,
+    )
     goal = nearest_link(links, goal_xy)
     if start == goal:
         return [start]

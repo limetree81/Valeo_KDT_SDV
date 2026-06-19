@@ -4,8 +4,8 @@ The whole system shares ONE fixed datum. It is NOT the HD-map storage anchor
 (enu_origin_wgs84 in testarea_all_enu.json) -- that point sits ~1.7 km from the
 driving area, which overflows 0x10D Ego_X/Y (int16 x 0.01 m, +-327 m). Instead
 the datum is a point inside the driving area, picked in QGIS at the centre of
-the demo area: lat 35.8341190, lon 128.6862139 (= ENU (658.30, 190.29) m
-relative to the HD json origin via the equirectangular model below).
+the demo area: lat 35.8341190, lon 128.6862139 (= ENU ~(658, 190) m
+relative to the HD json origin; see the offset note below).
 This node puts that single origin on CAN at 1 Hz so the PC_UI (and any other
 datum consumer) anchors to exactly the same point the GPS/EKF localization uses.
 See docs/decisions/2026-06-10_datum-fixed.md.
@@ -45,11 +45,13 @@ except ImportError:  # pragma: no cover - ROS target dependency
 
 # Fixed datum (WGS84), picked in QGIS at the centre of the demo driving area.
 # 정본은 ~/ros2_ws/config/common.yaml datum_lat/lon — 동기 유지.
-# Forward-transformed to ENU (658.3042, 190.2895 m, relative to the HD json
-# enu_origin) with the equirectangular model R=6378137 that gps_enu_bridge uses,
-# so the system's own WGS84<->ENU stays self-consistent; map_offset_xy =
-# -(that ENU) = (-658.3042, -190.2895). 7 decimals == the 0x108 1e-7 deg
-# resolution (encodes to 358341190 / 1286862139).
+# 측위·맵 정합은 HD맵과 동일 투영(EPSG:5179)으로 한다(gps_coordinate_model=epsg5179).
+# datum 을 EPSG:5179 로 투영 후 맵 origin5179 를 빼면 datum 의 맵-로컬 좌표
+# (656.5411, 197.5677) = 기하 정합값의 기준점이다. 실제 적용 map_offset_xy 는
+# common.yaml 단일 출처(기하값 + 맵 georef 보정)이며 런치가 주입한다 — 여기에 값을
+# 하드코딩하지 않는다. (구 ecef_enu 기준 [-659.0465,-189.6926]은 투영 불일치로 폐기.)
+# 위 datum lat/lon 의 7 decimals == 0x108 1e-7 deg resolution
+# (encodes to 358341190 / 1286862139).
 DATUM_LAT_DEFAULT = 35.8341190
 DATUM_LON_DEFAULT = 128.6862139
 

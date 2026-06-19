@@ -1,5 +1,7 @@
 """Unit tests for route_graph (pure, synthetic networks — no map file)."""
 
+import math
+
 import pytest
 
 from hd_planning import route_graph as rg
@@ -19,6 +21,19 @@ def test_nearest_link_snaps_to_closest_polyline():
     assert rg.nearest_link(LINKS, (1.0, 0.2)) == "A"
     assert rg.nearest_link(LINKS, (25.0, -0.3)) == "C"
     assert rg.nearest_link(LINKS, (10.2, 8.0)) == "D"
+
+
+def test_nearest_link_heading_gate_rejects_opposite_direction():
+    links = {
+        "wrongway_closer": [(10.0, 0.2), (0.0, 0.2)],   # heading west, closer
+        "same_dir_farther": [(0.0, 1.0), (10.0, 1.0)],  # heading east
+    }
+    assert rg.nearest_link(links, (1.0, 0.0)) == "wrongway_closer"
+    assert rg.nearest_link(
+        links, (1.0, 0.0),
+        heading_rad=0.0,
+        max_heading_error_rad=math.radians(120.0),
+    ) == "same_dir_farther"
 
 
 def test_graph_adjacency_shares_junctions():

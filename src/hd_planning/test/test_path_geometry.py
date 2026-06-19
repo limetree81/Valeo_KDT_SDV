@@ -196,3 +196,25 @@ def test_heading_at():
     assert geom.heading_at(pts, 0) == pytest.approx(math.pi / 2)
     assert geom.heading_at(pts, 1) == pytest.approx(math.pi / 2)  # clamps to last seg
     assert geom.heading_at([(0.0, 0.0)], 0) == 0.0
+
+
+# --- local-window projection (item 6: read-only map-matching) -----------------
+def test_project_point_window_prefers_local_over_global_nearest():
+    # 두 평행 차선이 겹쳐 보이는 멀티링크 경로: 위(y=0) 차선을 지나다가 GPS 노이즈로
+    # 점이 아래(y=0.2) 평행 사본에 더 가깝게 찍혀도, 윈도우가 직전 station 근처(앞쪽
+    # 차선)로 투영을 묶어 뒤/평행 사본으로 튀지 않아야 한다.
+    pts = [(0.0, 0.0), (10.0, 0.0),           # 앞 차선 (station 0..10)
+           (10.0, 0.2), (0.0, 0.2)]            # 되돌아오는 평행 차선 (station 10.2..20.2)
+    # 전역 최근접은 아래 사본(station~17)으로 갈 수 있다.
+    glob = geom.project_point(pts, 3.0, 0.15)
+    win = geom.project_point_window(pts, 3.0, 0.15, 1.0, 8.0)   # 직전 s≈3 근처 윈도우
+    assert win["arclen"] < 8.0            # 앞 차선에 머문다
+    assert win["arclen"] <= glob["arclen"]
+
+
+def test_project_point_window_falls_back_when_window_empty():
+    pts = [(0.0, 0.0), (10.0, 0.0)]
+    # 윈도우가 경로 밖(음수 구간)이면 전역 최근접으로 폴백.
+    win = geom.project_point_window(pts, 3.0, 0.0, -100.0, -50.0)
+    glob = geom.project_point(pts, 3.0, 0.0)
+    assert win["arclen"] == pytest.approx(glob["arclen"])

@@ -40,12 +40,24 @@ shared:
   # [실측] 최대 조향각 한계. 실측값. Pure Pursuit 자전거모델 기준 '등가 조향각'이며,
   #   CAN 명령각(0x010)이나 좌우 개별 바퀴각이 아니다.
   max_steer_deg: 11.0
+  # [실측필요] 좌/우 비대칭 조향 한계. 내부 자전거모델 기준 left=+, right=-.
+  #   CAN 명령은 부호가 반대라 왼쪽 최대 조향은 음수 명령으로 송신된다.
+  max_steer_left_deg: 30.0
+  max_steer_right_deg: 11.0
   # [실측] 윤거(좌우 바퀴 거리). can_bridge_node 오도메트리 yaw 계산용.
   #   전륜 윤거 0.48 m, 후륜 윤거 0.50 m(실측). 후륜 인코더 오도메트리 기준이라 0.50 m를 쓴다.
   wheel_track_m: 0.495
+  # [실측] 엔코더 환산. can_bridge_node: m/count = wheel_circumference_m / count_per_wheel_rev.
+  #   [2026-06-19 STM32 재캘리] STM32 #define으로 확정한 거리/카운트를 그대로 재현하도록
+  #   count_per_wheel_rev를 역산(wheel_circumference_m 0.701 유지):
+  #     LEFT_M_PER_COUNT 0.00010442 (9577 counts/m) -> 0.701/0.00010442 = 6713.273
+  #     RIGHT_M_PER_COUNT 0.00010909 (9167 counts/m) -> 0.701/0.00010909 = 6425.887
+  #   round-trip 검증: 0.701/6713.273=0.00010442, 0.701/6425.887=0.00010909 (8자리 일치).
+  #   ※ 이전값 6538/6202는 9327/8847 counts/m로 거리를 과대보고 → 종방향 station DR 오차.
+  #   STM32 #define을 바꾸면 여기 두 값도 같은 식으로 동기할 것.
   wheel_circumference_m: 0.701
-  left_count_per_wheel_rev: 6746.0
-  right_count_per_wheel_rev: 6633.0
+  left_count_per_wheel_rev: 6713.273
+  right_count_per_wheel_rev: 6425.887
   # [환경] 운용 속도(목표). docs/00_project-overview: 3~5 km/h. 보수적 하단 3 km/h.
   target_speed_mps: 0.833      # 3.0 km/h
   # 목적지 정지 반경(m). docs 수치 없음 — 저속 정지 허용오차. [확인필요]
@@ -65,6 +77,15 @@ shared:
   #   [SIL실측 2026-06-10] 3~5km/h에선 사실상 Ld=0.8 상수. 실차 재튜닝 가능.
   pp_lookahead_min_m: 0.8
   pp_lookahead_max_m: 1.2
+  # [2026-06-19] Stanley류 헤딩 정렬 항: 내부조향 += heading_gain·(경로접선−현재헤딩).
+  #   차선이 끊겨도 차가 경로 방향에 정렬된 채 가게 한다(횡보정이 쉬는 동안 방향 유지).
+  #   부호: he>0(경로가 헤딩보다 좌측) → 좌조향(+).
+  #   [2026-06-19 활성 0.3] SIL 폐루프 부호·안정 검증 완료(test_heading_term_sil):
+  #     비포화 헤딩오차에서 gain↑일수록 횡이탈 단조감소(0.026→0.021m, gain 0~0.8 전부 수렴),
+  #     회전 CTE 무손상(0.013→0.011m), GPS 스파이크 이탈 0.373→0.319m. 직선 지속 GPS bias는
+  #     무변(정상상태 he≈0이라 이 항의 레버 아님 — 그건 횡권한 문제). 보수적 0.3으로 시작,
+  #     ★실차 rosbag 확인 후 0.5~0.6까지 상향 검토. 0.0으로 되돌리면 차선끊김 시 정렬 약화.
+  pp_heading_gain: 0.3
   # 장애물 정지 게이트(obstacle_reaction_node): /detections(YOLO 단안 거리) 기준 소프트 정지.
   #   진입: dist <= stop / 해제: dist > release (히스테리시스, release > stop 유지). [확인필요] 실차 튜닝 전.
   obstacle_stop_distance_m: 2.0
@@ -90,6 +111,7 @@ shared:
   maneuver_overtake_range_m: 12.0     # overtake 회랑 검사 범위(마주오는 차로라 길게)
   maneuver_bubble_long_m: 0.6         # 기동 중 비상 버블(전방 박스) 길이
   maneuver_bubble_half_m: 0.30        # 버블 반폭(차폭 절반 0.275m + 여유)
+  maneuver_trigger_distance_m: 4.0     # 회피 후보 감지 거리(stop 2.0m보다 앞에서 FSM 준비)
   maneuver_min_trigger_dist_m: 1.5    # 장애물이 이보다 가까우면 기동 불가(정지-대기)
 
   # ---------------------------------------------------------------------------
@@ -120,24 +142,63 @@ shared:
   # ---------------------------------------------------------------------------
   # [환경] EKF 구성: "dual"(local odom→base + global map→odom, GPS 포함) / "local_only".
   ekf_mode: dual
+  # [2026-06-19 item 10] 2단계 초기 자세. auto = 평소 GPS+헤딩게이팅+차선+랜드마크 자동
+  #   초기화(기본). survey = 차를 알려진 측량 출발점에 놓고 그 점 좌표+나침반 헤딩으로
+  #   set_pose 고정(GPS 무시) — 자동이 못 믿을 때 운영자가 명시 선택. ★측량점에 정확히
+  #   놓였을 때만 survey 사용. survey_point_5179는 사용자가 확정(예 P4 [1107125.81,1760349.48]).
+  #   init_yaw_rad가 .nan이면 나침반(/imu/mag) 최신 yaw 사용(map ENU, 0=동/CCW+).
+  init_mode: auto
+  survey_point_5179: [0.0, 0.0]
+  init_yaw_rad: .nan
   # [확인필요] 실차 /ego_pose 소스: odom_to_ego_node가 이 Odometry를 PoseStamped로
   #   변환해 계획/제어에 공급한다. dual이면 /odometry/global(map), local_only이면
-  #   /odometry/filtered(odom). 단 EKF map 프레임과 hd_path 로컬 프레임 정합(datum)은
-  #   별도 과제(README §부족한 것).
+  #   /odometry/filtered(odom). EKF map 프레임 ↔ hd_path 로컬 프레임 정합은 측위·맵을
+  #   동일 EPSG:5179 투영으로 맞춰 해결(gps_coordinate_model=epsg5179 + map_offset_xy).
+  #   ★실차 GPS 재검증 후 자율주행. 근거: 2026-06-18_frame-alignment-root-cause-epsg5179.md
   ego_pose_source: /odometry/global
   # [환경] GPS 시리얼 포트/보레이트 (MicoAir M10, CP2102 USB-TTL).
   gps_port: /dev/serial/by-id/usb-Silicon_Labs_CP2102_USB_to_UART_Bridge_Controller_0001-if00-port0
   gps_baud: 115200
-  gps_coordinate_model: ecef_enu
+  # HD맵(testarea_all_enu.json)이 EPSG:5179 격자 ENU이므로 측위도 동일 투영으로 내야
+  # 정합된다. ecef_enu는 자오선수렴 회전+스케일로 위치의존 2~4m 오차(2026-06-17 필드테스트
+  # 정합실패 근본원인). epsg5179 = 맵과 동일 프레임. ★실차 GPS 재검증 필수.
+  # 근거: reports/eng-notes/2026-06-18_frame-alignment-root-cause-epsg5179.md
+  gps_coordinate_model: epsg5179
   gps_min_fix_status: 0
   gps_require_known_covariance: true
-  gps_min_horizontal_covariance_m2: 0.01
+  # [2026-06-19] EKF가 비-RTK GPS를 과신해 ego가 횡·종으로 튀던 문제 → 측정 공분산의
+  #   하한(floor)을 0.01(σ0.1m)에서 5.0(σ≈2.24m)으로 올린다(lever-arm 제거로 GPS를 더
+  #   불신해야 하므로 3.0→5.0 추가 상향). 비-RTK 실측 표류 ±2~5m 대비 보수적 하한. EKF가
+  #   GPS 한 픽스에 끌려가지 않고 휠오도/IMU와 가중평균하게 함(값 클수록 GPS 신뢰↓).
+  #   raw 공분산이 이보다 크면 그 값을 그대로 쓴다(상한 max=25).
+  gps_min_horizontal_covariance_m2: 5.0
   gps_min_vertical_covariance_m2: 0.04
   gps_default_horizontal_covariance_m2: 4.0
   gps_default_vertical_covariance_m2: 9.0
   gps_max_horizontal_covariance_m2: 25.0
   gps_max_vertical_covariance_m2: 100.0
   gps_max_datum_distance_m: 5000.0
+  # GPS 헤딩프레임 lever-arm 보정(odom_to_ego_node): corrected = antenna - R(yaw)·(fwd,left).
+  #   [2026-06-19 제거] 8m/-3m는 물리 안테나 거리가 아니라 GPS/georef 오차를 헤딩프레임
+  #   상수로 흡수하던 실험값이었는데, 헤딩따라 회전해 회전 중 ego를 왜곡시켰다. 0으로 끄고
+  #   GPS는 공분산 상향(위 5.0)으로 불신, 횡은 lane_correct/lane_follow가 잡는다.
+  gps_lever_forward_m: 0.0
+  gps_lever_left_m: 0.0
+  # [2026-06-19 ON, 맵매칭 측위] /ego_pose 차선 횡측위 보정(odom_to_ego): 차선이 검출되면
+  #   ego의 횡위치를 헤딩 게이팅으로 고른 "내 진행방향 차로중심선" + lane_dev 위에 올린다.
+  #   GPS 횡은 버린다(차선이 횡의 진실). 어느 중심선이냐는 헤딩 게이팅으로 고르므로(대향
+  #   180° 배제) GPS가 옆으로 밀려도 대향에 안 붙는다. SIL 폐루프 증명(test_lane_correct_sil):
+  #   지속 GPS편향 +0.5m에도 TRUE 횡오차 0.000m(완전 제거), +2m 편향으로 대향이 더 가까워도
+  #   대향 미흡착. ★주의: 이건 "차선+헤딩으로 고른 올바른 차로에 올리기"라 OK. 과거 문제였던
+  #   "GPS만 보고 아무 중심선에 붙기"와는 다름. lane_follow(아래)는 OFF(이중보정 금지).
+  #   차선 끊김 구간은 ego가 EKF로 잠깐 복귀(단기 DR 보강은 후속 과제).
+  lane_correct_enable: true
+  lane_correct_max_m: 4.0
+  lane_correct_heading_max_error_deg: 90.0
+  # 차선 끊김 시 단기 횡 DR 유지(초): lane_dev가 lane_dev_timeout_s를 넘겨도 이 시간까진 마지막
+  #   lane_dev를 유지한 채 ego를 차로중심선에 올린다(GPS 횡 복귀 방지). 초과 시 EKF 복귀+경고.
+  #   12V 저속이라 수초 유지는 drift 미미. SIL 검증(test_lane_gap_hold_sil).
+  lane_gap_hold_s: 2.0
   prefer_gps_heading: true
   gps_heading_timeout_ms: 500.0
   gps_heading_speed_threshold_mps: 0.2
@@ -175,13 +236,35 @@ shared:
   #   방향성 그래프 탐색으로 경로 생성. ★ 이 키가 없으면 비어있을 때 best-effort
   #   fallback 체이닝(토폴로지 없음=나쁨)으로 빠지므로 dynamic_routing:true 필수.
   dynamic_routing: true
+  routable_layers: ["SEC01_2023_a2_link"]
   lane_change_penalty_m: 8.0
-  # [결정고정] HD좌표→로컬프레임 오프셋 = -(datum ENU (658.3042, 190.2895)).
-  #   route 시작점 기준이 아니라 datum 기준이다(전 구성요소 공통 프레임).
-  #   datum이 바뀌면 오프라인 재계산(손으로 임의값 넣지 말 것).
-  map_offset_xy: [-659.0465, -189.6926]
-  # SIL 초기 자세 [x, y, yaw(rad)] — route 112525 시작 접선(datum 프레임,
-  #   hd_planning path_geometry로 오프라인 계산: chain_by_ids+resample 0.2 m).
+  # 동적 라우팅 시작 링크 선택 시 ego heading과 링크 진행방향 차이가 이 값보다 큰
+  # 후보는 배제한다. 반대방향 차로 매칭 방지용(사용자 확인: heading 신뢰 가능).
+  # [2026-06-19] 120→90: 직각(90°)을 넘으면 대향 차로로 본다. 방향성 라우트(2023 a2_link
+  #   유향 그래프)가 1차 방어이고 이 게이트는 보조 안전장치. ⚠출발 시 헤딩이 90° 넘게
+  #   틀어져 있으면 시작 링크 후보가 없어 경로 미생성(정지 대기) — 대향 차로 매칭보다 안전.
+  start_heading_max_error_deg: 90.0
+  # [2026-06-19 item 3] 종방향 station dead-reckoning: 엔코더(/wheel/odom)로 경로상 진행
+  #   거리를 누적해 종방향 제어 기준으로 삼는다(EKF/GPS는 횡·모니터링용). 초기 1회만 ego
+  #   투영으로 seed. Pi 랜드마크(정지선) 통과 시 HD 정지선 station으로 slew 리셋(드리프트
+  #   보정). SIL은 sil_vehicle_sim이 완전한 엔코더를 흉내내 그대로 닫힌다.
+  use_station_dr: true
+  station_reset_slew_frames: 10    # 랜드마크 리셋 점프를 이 프레임 수에 걸쳐 부드럽게 흡수
+  landmark_match_window_m: 8.0     # 통과 이벤트를 ±이 거리 안 HD 정지선에만 매칭
+  # HD좌표→로컬프레임 오프셋.
+  #   [차량GPS 검증 2026-06-18] 차로중심선 확정점 6개(B~G, 차량 실측 ego)로 검증.
+  #   네이버 12점 값(-657.3878,-190.1039)이 이미 정확함을 확인 — 추가 보정 (ΔE-0.37,
+  #   ΔN+1.25)뿐, 잔차 RMS 0.99m, 회전/스케일 없음. (점 A는 중심 미정렬/GPS spike
+  #   불량점으로 폐기: 같은 구역 G는 0.43m인데 A만 9.71m였음.)
+  #   → 차량GPS 검증값 [-657.7544, -188.8528]. 남은 ~1m는 안테나 lever-arm+GPS노이즈.
+  #   기하값 [-656.5411,-197.5677], 네이버값 [-657.3878,-190.1039]은 폐기.
+  #   근거: 2026-06-18_map-georef-naver-fit.md
+  map_offset_xy: [-657.7544, -188.8528]
+  # SIL 초기 자세 [x, y, yaw(rad)] — sil_vehicle_sim 전용(하드웨어 미사용).
+  #   route 112525 시작 접선(datum 프레임, path_geometry chain_by_ids+resample 0.2m 오프라인 계산).
+  #   ⚠ 이 값은 SIL의 옛 ecef offset과 한 쌍이다 → SIL은 sim.yaml이 offset/이 값을 함께
+  #   오버라이드하므로 그쪽이 실효. (여기 base 값은 위 epsg5179 offset과 짝이 안 맞지만
+  #   하드웨어선 미사용이라 무해.)
   initial_pose_xy_yaw: [106.4352, -46.3437, 3.0164]
 
   # ---------------------------------------------------------------------------
@@ -205,6 +288,9 @@ shared:
   camera_width: 640
   camera_height: 480
   camera_fps: 30
+  # [2026-06-19 item 4] 정면 카메라 정지선 거리 prior 처리 주기(Hz). GPU를 YOLO26과
+  #   공유하므로 저주기. 정지선 prior 윈도우 근처에서만 의미 있고, sparse flow만 돈다.
+  stopline_prior_rate_hz: 4.0
   # [환경] RPLIDAR C1 시리얼 (docs/03: UART 460800bps). USB 순서 대신 by-id 고정 경로를 쓴다.
   lidar_serial_port: /dev/serial/by-id/usb-Silicon_Labs_CP2102N_USB_to_UART_Bridge_Controller_c4699a05086ff01199dc4d9b1045c30f-if00-port0
   lidar_serial_baudrate: 460800
@@ -215,14 +301,32 @@ shared:
   # [환경] Pi5 좌/우 차선 UDP 포트 (docs/03 네트워크: 9001/9002).
   lane_udp_port_left: 9001
   lane_udp_port_right: 9002
-  # 패킷 포맷은 Pi 정본 packet.py(<IIhBB, 12바이트)로 고정 — 노드가 packet.unpack 사용.
-  # 차선 추종을 제어에 반영할지(pure_pursuit). 배선 ARM — true지만 gain=0이라
-  #   조향 권한 0. 실차에서 gain을 ros2 param set으로 서서히 올려 라이브 튜닝한다.
-  use_lane_correction: true
-  # 횡방향 제어 게인(rad per m) — pure_pursuit 소비. [확인필요] 실차 튜닝 시작값.
-  #   부호 확정: 양수 = 우드리프트(lane_dev>0) 시 좌조향 복귀(중앙으로).
-  lane_correction_gain: 0.9
-  # 차선값 staleness 타임아웃(s) — 이 시간 새 /lane/center_deviation이 없으면 보정 해제.
+  # [2026-06-19 item 3 연동] Pi 랜드마크(정지선/횡단보도) 통과 이벤트 UDP 포트(EVENT_PORTS).
+  #   lane(9001/9002)과 분리. landmark_udp_node가 수신해 /landmark/pass(String) 발행 →
+  #   hd_path가 station 리셋. 포맷=정본 packet.py 이벤트(매직 LMK1, 16B <4sIIBBBB) — Pi와
+  #   byte-identical 공유. min_conf=Pi lane min_conf와 동일.
+  landmark_udp_ports: [9011, 9012]
+  landmark_min_conf: 60
+  landmark_debounce_s: 1.0    # 좌/우·버스트 중복 통과를 이 시간 안엔 1회만 발행
+  # 패킷 포맷 packet.py: 12B(<IIhBB) 또는 14B(<IIhBBh, +lane_angle_cdeg) 둘 다 허용.
+  # [2026-06-19 OFF] 제어단 차로중심 추종(pure_pursuit가 lane_dev로 lookahead 타깃 횡시프트).
+  #   횡 측위는 위 lane_correct(ego를 차로중심선에 올림)가 단일 루프로 담당하므로 OFF
+  #   (둘 다 켜면 이중보정). SIL 비교(test_redesign_sil vs test_lane_correct_sil): 지속 GPS
+  #   편향에 lane_follow는 절반(-0.25m)만, lane_correct는 완전(0.00m) 제거 — lane_correct 채택.
+  #   아래 lane_dev_sign 등은 lane_correct가 공유하므로 유지(같은 부호 규약).
+  lane_follow_enable: false
+  # [실차확정 2026-06-18] 이 하드웨어는 차가 우드리프트일 때 lane_dev가 음수로 나온다
+  #   (주행로그: 차 우로감 → lane_dev −0.08→−0.42). lane_pos_left = lane_dev_sign*lane_dev 가
+  #   "차의 차로중심 대비 횡위치(좌+)"가 되도록 +1.0. (이전 측위보정의 부호와 동일 규약 유지.)
+  #   ★주행 전 부호검증: 정지+차선보임 상태에서 차를 손으로 차로 오른쪽으로 밀면 타깃이
+  #     왼쪽으로(=좌조향 명령, command_steer_deg 음수) 가야 정상(음의 피드백). 반대면 부호 뒤집기.
+  lane_dev_sign: 1.0
+  lane_offset_max_m: 1.0       # 타깃 횡시프트 클램프(m). 한 번에 과하게 안 틀게.
+  lane_offset_alpha: 0.2       # 횡시프트 저역통과(0~1, 클수록 빠름). 급조향 방지.
+  # 차선 끊김(gap)이 이 시간을 넘으면 경고(throttle). 그 사이 횡보정은 0으로 감쇠하고
+  #   heading항+PP로 경로정렬만 유지(12V 저속이라 수초 drift 미미). [확인필요] 실차 튜닝.
+  lane_gap_warn_s: 1.5
+  # 차선값 staleness 타임아웃(s) — 이 시간 새 /lane/center_deviation이 없으면 횡보정 해제.
   #   드롭아웃 중 낡은 편차로 계속 조향하는 것 방지. [확인필요] 실차 발행률 보고 조정.
   lane_dev_timeout_s: 0.5
   # pivot "중앙선에서 일정 오프셋 우측 유지". 융합 출력(편차 m)에서 이 값을 뺌. 0=무효.
@@ -265,9 +369,9 @@ shared:
   kpi_log_dir: ~/valeo_kpi_logs
   kpi_log_period_s: 0.5
   # rosbag2 전체 녹화. launch에서 고대역 원시 토픽(image_raw/scan 등)은 제외한다.
-  rosbag_record: false
+  rosbag_record: true
   # /debug UDP 브리지 동시 실행. 필요 없으면 false.
-  rosbag_record_debug_bridge: false
+  rosbag_record_debug_bridge: true
   # 후방 모니터 UDP 포트 (docs/03: 9003). [환경]
   rear_monitor_udp_port: 9003
 

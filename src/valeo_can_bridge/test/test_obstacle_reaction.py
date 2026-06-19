@@ -34,11 +34,13 @@ def node(monkeypatch):
     n._fake_t = fake
     n._cmds = []
     n._stops = []
+    n._candidates = []
     n._nudges = []
     n._opps = []
     n._cmd_pub.publish = lambda m: n._cmds.append(list(m.data))
     n._dist_pub.publish = lambda m: None
     n._stop_active_pub.publish = lambda m: n._stops.append(bool(m.data))
+    n._candidate_pub.publish = lambda m: n._candidates.append(bool(m.data))
     n._nudge_pub.publish = lambda m: n._nudges.append(bool(m.data))
     n._opp_pub.publish = lambda m: n._opps.append(bool(m.data))
     yield n
@@ -141,19 +143,30 @@ def test_lidar_only_mode_lidar_timeout_stops(node):
 # --- 회피 기동(NUDGE/OVERTAKE) 판정·버블 게이팅 ------------------------------
 
 def test_maneuver_flags_true_when_side_corridors_clear(node):
-    # 중앙 회랑 2.0m 장애물(우측 치우침), nudge(좌 0.6)·overtake(좌 1.0) 회랑은 빔
+    # 중앙 회랑 3.5m 장애물(우측 치우침), stop 거리 밖이지만 회피 후보로는 충분히 가까움.
     node._on_detection(_det(10.0))
-    node._on_lidar(_cloud([(2.0, -0.2)]))
+    node._on_lidar(_cloud([(3.5, -0.2)]))
     node._on_cmd(_cmd())
+    assert node._stops[-1] is False
+    assert node._candidates[-1] is True
     assert node._nudges[-1] is True and node._opps[-1] is True
 
 
 def test_maneuver_flags_publish_without_raw_cmd(node):
     # cmd_raw가 잠깐 멈춰도 FSM의 회피 가능 입력은 timer 경로로 유지돼야 한다.
     node._on_detection(_det(10.0))
-    node._on_lidar(_cloud([(2.0, -0.2)]))
+    node._on_lidar(_cloud([(3.5, -0.2)]))
     node._tick_maneuver_flags()
+    assert node._candidates[-1] is True
     assert node._nudges[-1] is True and node._opps[-1] is True
+
+
+def test_maneuver_flags_false_beyond_trigger_distance(node):
+    node._on_detection(_det(10.0))
+    node._on_lidar(_cloud([(6.0, -0.2)]))
+    node._on_cmd(_cmd())
+    assert node._candidates[-1] is False
+    assert node._nudges[-1] is False and node._opps[-1] is False
 
 
 def test_maneuver_preempts_stop_when_side_corridor_clear(node):

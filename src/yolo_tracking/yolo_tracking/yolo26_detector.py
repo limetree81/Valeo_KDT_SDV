@@ -125,67 +125,73 @@ class Yolo26FinalDetectorNode(Node):
         target_angle_deg = 0.0
 
         if self.current_model is not None:
-            self.total_inference_count += 1
-            start_time = time.time()
-            results = self.current_model(frame, conf=0.15, imgsz=640, verbose=False)
-            inference_latency_ms = (time.time() - start_time) * 1000
-            
-            raw_fps = 1000 / inference_latency_ms if inference_latency_ms > 0 else 0
-            self.fps_history.append(raw_fps)
-            
-            if self.current_mode == "light":
-                self.light_total_latency += inference_latency_ms
-                self.light_inference_count += 1
-            elif self.current_mode == "heavy":
-                self.heavy_total_latency += inference_latency_ms
-                self.heavy_inference_count += 1
+            try:
+                self.total_inference_count += 1
+                start_time = time.time()
+                results = self.current_model(frame, conf=0.15, imgsz=416, verbose=False)
+                inference_latency_ms = (time.time() - start_time) * 1000
 
-            if results[0].boxes is not None and len(results[0].boxes) > 0:
-                for box in results[0].boxes:
-                    raw_cls = int(box.cls[0].item())
-                    current_ui_cls_id = 0 if raw_cls == 0 else (2 if raw_cls == 1 else -1)
-                    
-                    if current_ui_cls_id != -1:
-                        x1, y1, x2, y2 = box.xyxy[0].tolist()
-                        box_width = int(x2 - x1)
-                        box_height = int(y2 - y1)
-                        cx = (x1 + x2) / 2.0
-                        angle_deg = (cx - 320.0) / 320.0 * 35.0  # C920 HFOV 70°, 중앙=0°, 좌=-35°, 우=+35°
-                        
-                        if box_width > 0 and box_height > 0:
-                            current_dist_m = float('inf')
+                raw_fps = 1000 / inference_latency_ms if inference_latency_ms > 0 else 0
+                self.fps_history.append(raw_fps)
 
-                            # 👤 [공식 연산] 보행자
-                            if current_ui_cls_id == 0:
-                                dist_w = ((self.PERSON_WIDTH_CM * self.FOCAL_LENGTH) / box_width) / 100.0
-                                dist_h = ((self.PERSON_HEIGHT_CM * self.FOCAL_LENGTH) / box_height) / 100.0
-                                
-                                raw_dist = min(dist_w, dist_h)
-                                current_dist_m = round(raw_dist * 2.0) / 2.0
-                                current_dist_m = max(0.5, current_dist_m)
-                                debug_val = box_height 
+                if self.current_mode == "light":
+                    self.light_total_latency += inference_latency_ms
+                    self.light_inference_count += 1
+                elif self.current_mode == "heavy":
+                    self.heavy_total_latency += inference_latency_ms
+                    self.heavy_inference_count += 1
 
-                            # 🚗 [공식 연산] 차량
-                            elif current_ui_cls_id == 2:
-                                aspect_ratio = box_width / box_height
-                                real_width_cm = 450.0 if aspect_ratio > 1.5 else 180.0
-                                
-                                dist_w = ((real_width_cm * self.FOCAL_LENGTH) / box_width) / 100.0
-                                dist_h = ((self.CAR_HEIGHT_CM * self.FOCAL_LENGTH) / box_height) / 100.0
-                                
-                                raw_dist = min(dist_w, dist_h)
-                                current_dist_m = round(raw_dist * 2.0) / 2.0
-                                current_dist_m = max(0.5, current_dist_m)
-                                debug_val = box_width 
-                                
-                            # 🎯 [타겟 갱신]
-                            if current_dist_m < min_distance_m:
-                                min_distance_m, target_box, ui_cls_id = current_dist_m, box, current_ui_cls_id
-                                target_angle_deg = angle_deg
-                            elif abs(current_dist_m - min_distance_m) <= 0.15 and current_ui_cls_id == 0:
-                                min_distance_m, target_box, ui_cls_id = current_dist_m, box, current_ui_cls_id
-                                target_angle_deg = angle_deg
+                if results[0].boxes is not None and len(results[0].boxes) > 0:
+                    for box in results[0].boxes:
+                        raw_cls = int(box.cls[0].item())
+                        current_ui_cls_id = 0 if raw_cls == 0 else (2 if raw_cls == 1 else -1)
 
+                        if current_ui_cls_id != -1:
+                            x1, y1, x2, y2 = box.xyxy[0].tolist()
+                            box_width = int(x2 - x1)
+                            box_height = int(y2 - y1)
+                            cx = (x1 + x2) / 2.0
+                            angle_deg = (cx - 320.0) / 320.0 * 35.0  # C920 HFOV 70°, 중앙=0°, 좌=-35°, 우=+35°
+
+                            if box_width > 0 and box_height > 0:
+                                current_dist_m = float('inf')
+
+                                # 👤 [공식 연산] 보행자
+                                if current_ui_cls_id == 0:
+                                    dist_w = ((self.PERSON_WIDTH_CM * self.FOCAL_LENGTH) / box_width) / 100.0
+                                    dist_h = ((self.PERSON_HEIGHT_CM * self.FOCAL_LENGTH) / box_height) / 100.0
+
+                                    raw_dist = min(dist_w, dist_h)
+                                    current_dist_m = round(raw_dist * 2.0) / 2.0
+                                    current_dist_m = max(0.5, current_dist_m)
+                                    debug_val = box_height 
+
+                                # 🚗 [공식 연산] 차량
+                                elif current_ui_cls_id == 2:
+                                    aspect_ratio = box_width / box_height
+                                    real_width_cm = 450.0 if aspect_ratio > 1.5 else 180.0
+
+                                    dist_w = ((real_width_cm * self.FOCAL_LENGTH) / box_width) / 100.0
+                                    dist_h = ((self.CAR_HEIGHT_CM * self.FOCAL_LENGTH) / box_height) / 100.0
+
+                                    raw_dist = min(dist_w, dist_h)
+                                    current_dist_m = round(raw_dist * 2.0) / 2.0
+                                    current_dist_m = max(0.5, current_dist_m)
+                                    debug_val = box_width 
+
+                                # 🎯 [타겟 갱신]
+                                if current_dist_m < min_distance_m:
+                                    min_distance_m, target_box, ui_cls_id = current_dist_m, box, current_ui_cls_id
+                                    target_angle_deg = angle_deg
+                                elif abs(current_dist_m - min_distance_m) <= 0.15 and current_ui_cls_id == 0:
+                                    min_distance_m, target_box, ui_cls_id = current_dist_m, box, current_ui_cls_id
+                                    target_angle_deg = angle_deg
+
+            except Exception as e:
+                # 한 프레임의 추론/박스연산 실패가 노드 전체를 죽이지 않게 이 프레임만 건너뛴다
+                # (런치 respawn과 별개의 2차 방어: 일시적 CUDA/프레임 이상에 견딘다).
+                self.get_logger().warn("inference/processing 프레임 skip: %s" % e, throttle_duration_sec=2.0)
+                return
         # 📡 edge_optimizer 피드백
         metrics_msg = Float32()
         metrics_msg.data = float(inference_latency_ms)

@@ -1,3 +1,6 @@
+# ⚠️ DEPRECATED 중복 — setup.py는 launch/*.launch.py만 설치하므로 이 파일은
+# 빌드/설치되지 않는다. 정본은 valeo_system/launch/system.launch.py 하나뿐.
+# 혼동 방지를 위해 남겨둔 헤더 — 수정은 정본(launch/)에만 할 것.
 # valeo_system — HARDWARE master launch (full vehicle stack).
 """Full on-vehicle system per docs (post navigation-pivot architecture):
 
@@ -90,7 +93,7 @@ def _setup(context, *args, **kwargs):
             "right_count_per_wheel_rev": float(s["right_count_per_wheel_rev"]),
             "command_timeout_ms": int(s.get("can_command_timeout_ms", 1000)),
             "prefer_gps_heading": bool(s["prefer_gps_heading"]),
-            "gps_heading_timeout_ms": float(s["gps_heading_timeout_ms"]),
+            "gps_heading_timeout_ms": int(s["gps_heading_timeout_ms"]),
             "gps_heading_speed_threshold_mps": float(s["gps_heading_speed_threshold_mps"]),
             "gps_heading_max_accuracy_deg": float(s["gps_heading_max_accuracy_deg"]),
         }]))
@@ -118,7 +121,20 @@ def _setup(context, *args, **kwargs):
         package="valeo_system", executable="odom_to_ego_node",
         name="odom_to_ego_node", output="log",
         parameters=[{"input_topic": s["ego_pose_source"],
-                     "output_topic": "/ego_pose"}]))
+                     "output_topic": "/ego_pose",
+                     "gps_lever_forward_m": float(s.get("gps_lever_forward_m", 0.0)),
+                     "gps_lever_left_m": float(s.get("gps_lever_left_m", 0.0)),
+                     "lane_correct_enable": bool(s.get("lane_correct_enable", True)),
+                     "lane_dev_sign": float(s.get("lane_dev_sign", 1.0)),
+                     "lane_dev_timeout_s": float(s["lane_dev_timeout_s"]),
+                     "lane_gap_hold_s": float(s.get("lane_gap_hold_s", 2.0)),
+                     "lane_correct_max_m": float(s.get("lane_correct_max_m", 4.0)),
+                     "lane_correct_heading_max_error_deg": float(
+                         s.get("lane_correct_heading_max_error_deg",
+                               s.get("start_heading_max_error_deg", 90.0))),
+                     "map_path": expand(s["map_path"]),
+                     "map_offset_xy": [float(v) for v in s["map_offset_xy"]],
+                     "routable_layers": list(s.get("routable_layers", ["SEC01_2023_a2_link"]))}]))
 
     # ----- perception -----------------------------------------------------
     nodes.append(Node(
@@ -177,8 +193,12 @@ def _setup(context, *args, **kwargs):
             "cte_kd": float(s["pp_cte_kd"]),
             "lookahead_min": float(s["pp_lookahead_min_m"]),
             "lookahead_max": float(s["pp_lookahead_max_m"]),
-            "use_lane_correction": bool(s["use_lane_correction"]),
-            "lane_correction_gain": float(s["lane_correction_gain"]),
+            "heading_gain": float(s.get("pp_heading_gain", 0.0)),
+            "lane_follow_enable": bool(s.get("lane_follow_enable", False)),
+            "lane_dev_sign": float(s.get("lane_dev_sign", 1.0)),
+            "lane_offset_max_m": float(s.get("lane_offset_max_m", 1.0)),
+            "lane_offset_alpha": float(s.get("lane_offset_alpha", 0.2)),
+            "lane_gap_warn_s": float(s.get("lane_gap_warn_s", 1.5)),
             "lane_dev_timeout_s": float(s["lane_dev_timeout_s"]),
             "maneuver_side": s["maneuver_side"],
             "maneuver_nudge_offset_m": float(s["maneuver_nudge_offset_m"]),

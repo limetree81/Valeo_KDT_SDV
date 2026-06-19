@@ -12,6 +12,12 @@ shared:
   can_interface: virtual
 
   # --- 시뮬 시작 자세 (sil_vehicle_sim 전용) ---
+  # SIL은 GPS 투영과 무관(gps_enu_bridge 미기동, sil_vehicle_sim이 /ego_pose 직접 생성)
+  # 하므로 측위 프레임 정합 이슈가 없다. 하드웨어가 epsg5179로 전환되며 common.yaml
+  # map_offset_xy가 바뀌었으나, SIL은 자체 self-consistent (offset, initial_pose) 쌍을
+  # 유지하도록 offset을 여기 핀으로 박는다(=기존 ecef 기준값). 이 값과 아래 initial_pose는
+  # 한 쌍 — 둘 중 하나 바꾸면 함께 재산출.
+  map_offset_xy: [-659.0465, -189.6926]
   # route 112525 시작 접선(datum 프레임). route_link_ids/map_offset_xy 를 바꾸면 함께 재산출.
   initial_pose_xy_yaw: [106.4352, -46.3437, 3.0164]
 

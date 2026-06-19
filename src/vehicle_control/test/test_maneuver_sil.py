@@ -108,6 +108,7 @@ def _run_scenario(obstacle_pts, steps=1600):
     gate._cmd_pub.publish = lambda m: bus.__setitem__("cmd", list(m.data))
     gate._dist_pub.publish = lambda m: ctl._on_obstacle_distance(m)
     gate._stop_active_pub.publish = lambda m: fsm._on_obstacle(m)
+    gate._candidate_pub.publish = lambda m: fsm._on_candidate(m)
     gate._nudge_pub.publish = lambda m: fsm._on_nudge(m)
     gate._opp_pub.publish = lambda m: fsm._on_opp(m)
     fsm.mode_pub.publish = lambda m: gate._on_mode(m)
@@ -194,18 +195,20 @@ def test_overtake_passes_blocking_obstacle():
     print("\n[SIL 실측] OVERTAKE 최소 이격: %.3f m" % min_clear)
 
 
-def test_overtake_infeasible_geometry_aborts_safely():
-    # 0.6m 폭: 기하 한계 초과(도움닫기 부족) — 버블이 수렴 중 충돌 코스를 잡아
-    # 정지시키고, FSM이 OBSTACLE_STOP(정지-대기)으로 회귀해야 한다. 충돌 없음.
+def test_overtake_wider_obstacle_passes_with_early_trigger():
+    # 0.6m 폭: 예전 stop-distance 기반 트리거(2m)에서는 도움닫기가 부족해 버블 중단됐지만,
+    # 4m 후보 트리거에서는 일찍 OVERTAKE를 시작해 통과해야 한다.
     obstacle = [(6.0, y / 10.0) for y in range(-3, 4)]   # y=-0.3..+0.3
-    behaviors, min_clear, stop_seen, bubbles, sim = _run_scenario(obstacle, steps=800)
+    behaviors, min_clear, stop_seen, bubbles, sim = _run_scenario(obstacle)
 
     assert "OVERTAKE" in behaviors, behaviors            # 시도는 한다
-    assert bubbles > 0, "버블이 충돌 코스를 잡지 못함"
-    assert behaviors[-1] == "OBSTACLE_STOP", behaviors   # 중단 후 정지-대기
-    assert min_clear > 0.28, "충돌(차폭 반 0.275m 미만): %.3fm" % min_clear
-    assert sim.x < 6.0, "장애물을 뚫고 지나감: x=%.2f" % sim.x
-    print("\n[SIL 실측] 한계 시나리오 최소 이격: %.3f m" % min_clear)
+    assert "RESUME" in behaviors, behaviors
+    assert behaviors[-1] == "LANE_FOLLOW", behaviors
+    assert bubbles == 0, "비상 버블이 발동함(기동 기하 실패): %d회" % bubbles
+    assert min_clear > 0.35, "최소 이격 %.3fm — 충돌 위험" % min_clear
+    assert sim.x > 14.5, "장애물을 통과해 완주하지 못함: x=%.2f" % sim.x
+    assert stop_seen > 0, "목적지 정지 명령 없음"
+    print("\n[SIL 실측] 조기 OVERTAKE(0.6m 장애물) 최소 이격: %.3f m" % min_clear)
 
 
 def test_blocked_both_sides_stays_stopped():

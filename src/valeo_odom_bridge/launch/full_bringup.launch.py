@@ -1,3 +1,7 @@
+# ⚠️ DEPRECATED — 권위 런치 아님. 정본은 valeo_system/launch/system.launch.py.
+# 이 런치는 고아 can_odom_bridge + 자체 EKF를 띄운다. system.launch.py와 동시
+# 실행하면 /wheel/odom·/imu/data 이중 발행으로 EKF 입력이 오염된다. 단독
+# 센서 브링업 검증 용도로만 쓰고, 전체 시스템 기동에는 쓰지 말 것.
 from launch import LaunchDescription
 from launch.actions import DeclareLaunchArgument
 from launch.substitutions import LaunchConfiguration

@@ -2,6 +2,7 @@
 
 import math
 import struct
+import time
 
 import rclpy
 from rclpy.node import Node
@@ -47,6 +48,9 @@ class UbxFixBridge(Node):
             timeout=0.01
         )
 
+        # 시작 시 GPS 모듈 설정: 10Hz + SBAS 활성화 후 플래시 저장
+        self._configure_module()
+
         self.buffer = bytearray()
         self.rx_pvt_count = 0
         self.valid_fix_count = 0
@@ -57,6 +61,38 @@ class UbxFixBridge(Node):
         self.get_logger().info(
             f'UBX fix bridge started. port={self.port}, baud={self.baud}'
         )
+
+    def _ubx_packet(self, cls, id_, payload):
+        body = bytes([cls, id_]) + struct.pack('<H', len(payload)) + payload
+        ck_a = ck_b = 0
+        for b in body:
+            ck_a = (ck_a + b) & 0xFF
+            ck_b = (ck_b + ck_a) & 0xFF
+        return bytes([0xB5, 0x62]) + body + bytes([ck_a, ck_b])
+
+    def _configure_module(self):
+        # UBX-CFG-RATE: measRate=100ms(10Hz), navRate=1, timeRef=1(GPS time)
+        rate_pkt = self._ubx_packet(0x06, 0x08, struct.pack('<HHH', 100, 1, 1))
+        self.ser.write(rate_pkt)
+        time.sleep(0.3)
+
+        # UBX-CFG-SBAS: enable=1, usage=range+diffCorr+integrity(0x07), maxSBAS=3, scanAll
+        sbas_pkt = self._ubx_packet(
+            0x06, 0x16,
+            struct.pack('<BBBBI', 0x01, 0x07, 3, 0x00, 0x00000000)
+        )
+        self.ser.write(sbas_pkt)
+        time.sleep(0.3)
+
+        # UBX-CFG-CFG: save all sections to BBR+Flash+EEPROM
+        cfg_pkt = self._ubx_packet(
+            0x06, 0x09,
+            struct.pack('<IIIB', 0x00000000, 0x0000FFFF, 0x00000000, 0x07)
+        )
+        self.ser.write(cfg_pkt)
+        time.sleep(0.5)
+
+        self.get_logger().info('GPS module configured: 10Hz + SBAS enabled, saved to flash')
 
     def read_serial(self):
         data = self.ser.read(512)

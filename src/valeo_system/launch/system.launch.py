@@ -50,9 +50,10 @@ def _setup(context, *args, **kwargs):
             "frame_id": s["frame_laser"],
         }]))
     # camera_node hardcodes its device/resolution (no ROS params) -> launch as-is.
+    # respawn: v4l2 init이 느리고 글리치성이라 기동 중 죽으면 자동 재기동(인지 입력 보존).
     nodes.append(Node(
         package="yolo_tracking", executable="camera_node", name="camera_node",
-        output="log"))
+        output="log", respawn=True, respawn_delay=2.0))
 
     # GPS chain (reused from valeo_odom_bridge)
     nodes.append(Node(
@@ -95,10 +96,17 @@ def _setup(context, *args, **kwargs):
             "can_channel": s["can_channel_invehicle"],
             "can_bitrate": int(s["can_bitrate"]),
             "wheel_track_m": float(s["wheel_track_m"]),
+            "wheel_circumference_m": float(s["wheel_circumference_m"]),
+            "left_count_per_wheel_rev": float(s["left_count_per_wheel_rev"]),
+            "right_count_per_wheel_rev": float(s["right_count_per_wheel_rev"]),
             # 0x010 명령 watchdog. 미전달 시 노드 기본 200ms가 적용돼, 제어 명령이
             # 부하로 느려지면 명령 사이를 speed=0으로 메워 stop-go 진동이 난다.
             # common.yaml can_command_timeout_ms를 실제로 노드에 주입한다.
             "command_timeout_ms": int(s.get("can_command_timeout_ms", 1000)),
+            "prefer_gps_heading": bool(s["prefer_gps_heading"]),
+            "gps_heading_timeout_ms": int(float(s["gps_heading_timeout_ms"])),
+            "gps_heading_speed_threshold_mps": float(s["gps_heading_speed_threshold_mps"]),
+            "gps_heading_max_accuracy_deg": float(s["gps_heading_max_accuracy_deg"]),
         }]))
 
     # ----- localization: dual EKF (reuse valeo_odom_bridge configs) -------
@@ -116,7 +124,9 @@ def _setup(context, *args, **kwargs):
             package="robot_localization", executable="ekf_node",
             name="ekf_global_node", output="screen",
             parameters=[os.path.join(odom_share, "config", "ekf_global.yaml")],
-            remappings=[("odometry/filtered", "/odometry/global")]))
+            # set_pose는 global(map) EKF에만 — init_pose_node(survey)가 여기로 쏜다.
+            remappings=[("odometry/filtered", "/odometry/global"),
+                        ("set_pose", "/set_pose_global")]))
 
     # EKF Odometry -> /ego_pose(PoseStamped) 브리지: 실차에서 계획/제어 루프를 닫는다
     # (SIL에선 sil_vehicle_sim이 /ego_pose를 냈지만 실차엔 발행자가 없었다).
@@ -124,15 +134,54 @@ def _setup(context, *args, **kwargs):
         package="valeo_system", executable="odom_to_ego_node",
         name="odom_to_ego_node", output="log",
         parameters=[{"input_topic": s["ego_pose_source"],
-                     "output_topic": "/ego_pose"}]))
+                     "output_topic": "/ego_pose",
+                     "gps_lever_forward_m": float(s.get("gps_lever_forward_m", 0.0)),
+                     "gps_lever_left_m": float(s.get("gps_lever_left_m", 0.0)),
+                     "lane_correct_enable": bool(s.get("lane_correct_enable", True)),
+                     "lane_dev_sign": float(s.get("lane_dev_sign", 1.0)),
+                     "lane_dev_timeout_s": float(s["lane_dev_timeout_s"]),
+                     "lane_gap_hold_s": float(s.get("lane_gap_hold_s", 2.0)),
+                     "lane_correct_max_m": float(s.get("lane_correct_max_m", 4.0)),
+                     "lane_correct_heading_max_error_deg": float(
+                         s.get("lane_correct_heading_max_error_deg",
+                               s.get("start_heading_max_error_deg", 90.0))),
+                     "map_path": expand(s["map_path"]),
+                     "map_offset_xy": [float(v) for v in s["map_offset_xy"]],
+                     "routable_layers": list(s.get("routable_layers", ["SEC01_2023_a2_link"]))}]))
+
+    # 2단계 초기 자세(item 10): auto면 감시만, survey면 측량점+나침반으로 set_pose 고정.
+    #   측량점 5179 -> map frame 변환에 맵의 EPSG:5179 원점이 필요 -> 맵 파일에서 읽는다.
+    import json as _json
+    try:
+        with open(expand(s["map_path"])) as _mf:
+            _enu_origin_5179 = _json.load(_mf).get("enu_origin_epsg5179", [0.0, 0.0])
+    except (OSError, ValueError):
+        _enu_origin_5179 = [0.0, 0.0]
+    nodes.append(Node(
+        package="valeo_system", executable="init_pose_node",
+        name="init_pose_node", output="screen",
+        parameters=[{"init_mode": str(s.get("init_mode", "auto")),
+                     "survey_point_5179": [float(v) for v in s.get("survey_point_5179", [0.0, 0.0])],
+                     "enu_origin_5179": [float(v) for v in _enu_origin_5179],
+                     "map_offset_xy": [float(v) for v in s["map_offset_xy"]],
+                     "init_yaw_rad": float(s.get("init_yaw_rad", float("nan"))),
+                     "set_pose_topic": "/set_pose_global"}]))
 
     # ----- perception -----------------------------------------------------
+    # respawn: 기동 중 일시 크래시(GPU 경합·첫 프레임 이상)로 죽어도 자동 재기동.
+    # (이전: respawn 없어 한 번 죽으면 세션 내내 /detections 부재 = 인지 마비.)
     nodes.append(Node(
         package="yolo_tracking", executable="yolo26_detector",
-        name="yolo26_detector", output="screen"))
+        name="yolo26_detector", output="screen", respawn=True, respawn_delay=2.0))
     nodes.append(Node(
         package="valeo_system", executable="perception_adapter_node",
         name="perception_adapter_node", output="log"))
+    # 정면 카메라 정지선 거리 prior(item 4): 저주기·sparse flow로 GPU 절약, /model_mode
+    #   과부하면 쉰다. /landmark/station_prior 발행 -> hd_path 랜드마크 리셋 윈도우 좁힘.
+    nodes.append(Node(
+        package="valeo_system", executable="stopline_prior_node",
+        name="stopline_prior_node", output="log", respawn=True, respawn_delay=2.0,
+        parameters=[{"process_rate_hz": float(s.get("stopline_prior_rate_hz", 4.0))}]))
     nodes.append(Node(
         package="lidar_perception", executable="lidar_clusterer_node",
         name="lidar_clusterer", output="log", parameters=[{
@@ -158,7 +207,11 @@ def _setup(context, *args, **kwargs):
             "map_offset_xy": [float(v) for v in s["map_offset_xy"]],
             "dynamic_routing": bool(s.get("dynamic_routing", False)),
             "lane_change_penalty_m": float(s.get("lane_change_penalty_m", 8.0)),
+            "start_heading_max_error_deg": float(s.get("start_heading_max_error_deg", 90.0)),
             "goal_radius": float(s["goal_radius_m"]),
+            "use_station_dr": bool(s.get("use_station_dr", True)),
+            "station_reset_slew_frames": int(s.get("station_reset_slew_frames", 10)),
+            "landmark_match_window_m": float(s.get("landmark_match_window_m", 8.0)),
         }
         # Only pass route_link_ids when non-empty: an empty list has no inferable
         # element type and crashes ros2 launch param conversion. Empty -> the node
@@ -182,6 +235,8 @@ def _setup(context, *args, **kwargs):
         name="pure_pursuit_node", output="screen", parameters=[{
             "wheelbase_m": float(s["wheelbase_m"]),
             "max_steer_deg": float(s["max_steer_deg"]),
+            "max_steer_left_deg": float(s.get("max_steer_left_deg", s["max_steer_deg"])),
+            "max_steer_right_deg": float(s.get("max_steer_right_deg", s["max_steer_deg"])),
             "target_speed_mps": float(s["target_speed_mps"]),
             "goal_radius": float(s["goal_radius_m"]),
             "slow_radius_m": float(s["pp_slow_radius_m"]),
@@ -191,8 +246,12 @@ def _setup(context, *args, **kwargs):
             "cte_kd": float(s["pp_cte_kd"]),
             "lookahead_min": float(s["pp_lookahead_min_m"]),
             "lookahead_max": float(s["pp_lookahead_max_m"]),
-            "use_lane_correction": bool(s["use_lane_correction"]),
-            "lane_correction_gain": float(s["lane_correction_gain"]),
+            "heading_gain": float(s.get("pp_heading_gain", 0.0)),
+            "lane_follow_enable": bool(s.get("lane_follow_enable", False)),
+            "lane_dev_sign": float(s.get("lane_dev_sign", 1.0)),
+            "lane_offset_max_m": float(s.get("lane_offset_max_m", 1.0)),
+            "lane_offset_alpha": float(s.get("lane_offset_alpha", 0.2)),
+            "lane_gap_warn_s": float(s.get("lane_gap_warn_s", 1.5)),
             "lane_dev_timeout_s": float(s["lane_dev_timeout_s"]),
             "maneuver_side": s["maneuver_side"],
             "maneuver_nudge_offset_m": float(s["maneuver_nudge_offset_m"]),
@@ -219,6 +278,7 @@ def _setup(context, *args, **kwargs):
             "maneuver_overtake_range_m": float(s["maneuver_overtake_range_m"]),
             "maneuver_bubble_long_m": float(s["maneuver_bubble_long_m"]),
             "maneuver_bubble_half_m": float(s["maneuver_bubble_half_m"]),
+            "maneuver_trigger_distance_m": float(s["maneuver_trigger_distance_m"]),
             "maneuver_min_trigger_dist_m": float(s["maneuver_min_trigger_dist_m"]),
         }]))
     nodes.append(Node(
@@ -261,6 +321,14 @@ def _setup(context, *args, **kwargs):
             "hold_timeout_ms": float(s["lane_hold_timeout_ms"]),
             "max_lateral_speed_mmps": float(s["lane_max_lateral_speed_mmps"]),
             "center_offset_m": float(s["lane_center_offset_m"]),
+        }]))
+    # Pi 랜드마크(정지선/횡단보도) 통과 이벤트 UDP -> /landmark/pass (item 3 station 리셋 소스).
+    nodes.append(Node(
+        package="valeo_system", executable="landmark_udp_node",
+        name="landmark_udp_node", output="log", parameters=[{
+            "udp_ports": [int(p) for p in s.get("landmark_udp_ports", [9011, 9012])],
+            "min_conf": int(s.get("landmark_min_conf", 60)),
+            "debounce_s": float(s.get("landmark_debounce_s", 1.0)),
         }]))
 
     # ----- off-vehicle telemetry / UI / logging ---------------------------

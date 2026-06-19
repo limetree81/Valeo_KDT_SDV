@@ -25,6 +25,8 @@ pure_pursuit의 원시 명령을 받아 장애물/운영모드 조건에 따라 
   /maneuver/opposite_clear (Bool)  — overtake 오프셋(반대 차로) 회랑이 더 긴 범위로
                                      빈 경우. ★정적 점유 검사만 — 접근(마주오는) 물체의
                                      속도는 평가하지 않는다(실차 한계, 보수적 범위로 보완).
+  /maneuver/candidate_active (Bool) — 정지거리보다 앞에서 회피 검토를 시작할 전방
+                                     장애물 후보. FSM 전이 트리거와 stop gate를 분리한다.
   YOLO 거리/각도는 정면 장애물 후보와 측방 점유 보조 판단에 사용하고, LiDAR는 실제
   측방 회랑 clear 판정의 기준으로 쓴다. 회피 가능하면 정지 게이트보다 회피 전이를
   먼저 허용한다.
@@ -72,6 +74,9 @@ class ObstacleReactionNode(Node):
         # 측방 회랑 검사 범위(전방 x). overtake는 마주오는 차로라 더 길게 본다.
         self.declare_parameter('maneuver_nudge_range_m', 5.0)
         self.declare_parameter('maneuver_overtake_range_m', 8.0)
+        # 회피 후보 감지 거리. stop_distance보다 앞에서 FSM이 NUDGE/OVERTAKE를 준비한다.
+        # 기본 4m는 3km/h에서 약 4.8초 여유, 기동 ramp 2.5m보다 길다.
+        self.declare_parameter('maneuver_trigger_distance_m', 4.0)
         # 기동 중 비상 버블(전방 박스). half는 차폭 절반(0.275m)+여유 — 옆을 스치는
         # 장애물(의도된 통과)에는 안 걸리고 정면 충돌 코스에만 걸리게 좁다.
         self.declare_parameter('maneuver_bubble_long_m', 0.6)
@@ -96,6 +101,7 @@ class ObstacleReactionNode(Node):
         self._mnv_ot_off = self.get_parameter('maneuver_overtake_offset_m').value
         self._mnv_nudge_range = self.get_parameter('maneuver_nudge_range_m').value
         self._mnv_ot_range = self.get_parameter('maneuver_overtake_range_m').value
+        self._mnv_trigger_dist = self.get_parameter('maneuver_trigger_distance_m').value
         self._mnv_bubble_long = self.get_parameter('maneuver_bubble_long_m').value
         self._mnv_bubble_half = self.get_parameter('maneuver_bubble_half_m').value
         self._mnv_min_trigger = self.get_parameter('maneuver_min_trigger_dist_m').value
@@ -132,6 +138,7 @@ class ObstacleReactionNode(Node):
         self._nudge_clear = False   # 회피측 nudge 회랑이 빈 상태 (lidar 기준)
         self._opp_clear = False     # 회피측 overtake(반대차로) 회랑이 빈 상태
         self._bubble_hit = False    # 전방 비상 버블에 점 존재
+        self._maneuver_candidate = False
 
         self.create_subscription(
             Float32MultiArray, '/path_tracker/cmd_raw', self._on_cmd, 10)
@@ -152,6 +159,8 @@ class ObstacleReactionNode(Node):
             Bool, '/maneuver/nudge_possible', 10)
         self._opp_pub = self.create_publisher(
             Bool, '/maneuver/opposite_clear', 10)
+        self._candidate_pub = self.create_publisher(
+            Bool, '/maneuver/candidate_active', 10)
         if self._mnv_flag_period > 0.0:
             self.create_timer(self._mnv_flag_period, self._tick_maneuver_flags)
 
@@ -302,13 +311,20 @@ class ObstacleReactionNode(Node):
             self._corridor_half, nudge_c, self._mnv_nudge_range)
         yolo_blocks_opp = self._yolo_in_corridor(
             self._corridor_half, ot_c, self._mnv_ot_range)
-        ok_base = (self._mode != 'STOP' and self._lidar_fresh(now)
-                   and front_d is not None and front_d >= self._mnv_min_trigger)
+        candidate = bool(
+            self._mode != 'STOP'
+            and self._lidar_fresh(now)
+            and front_d is not None
+            and self._mnv_min_trigger <= front_d <= self._mnv_trigger_dist
+        )
+        ok_base = candidate
         nudge = bool(ok_base and self._nudge_clear and not yolo_blocks_nudge)
         opp = bool(ok_base and self._opp_clear and not yolo_blocks_opp)
+        self._maneuver_candidate = candidate
+        self._candidate_pub.publish(Bool(data=candidate))
         self._nudge_pub.publish(Bool(data=nudge))
         self._opp_pub.publish(Bool(data=opp))
-        return nudge, opp
+        return candidate, nudge, opp
 
     def _tick_maneuver_flags(self):
         self._publish_maneuver_flags(time.monotonic())
@@ -317,7 +333,7 @@ class ObstacleReactionNode(Node):
         if len(msg.data) < 4:
             return
         now = time.monotonic()
-        nudge_possible, opp_possible = self._publish_maneuver_flags(now)
+        maneuver_candidate, nudge_possible, opp_possible = self._publish_maneuver_flags(now)
 
         # FSM 운영모드 STOP = MRM 집행 — 다른 어떤 판단보다 우선.
         if self._mode == 'STOP':

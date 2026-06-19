@@ -59,6 +59,55 @@ def geodetic_to_enu(lat_deg, lon_deg, alt_m, lat0_deg, lon0_deg, alt0_m):
     )
 
 
+# --- EPSG:5179 (Korea 2000 / Unified CS, Transverse Mercator on GRS80) ---
+# HD 맵(testarea_all_enu.json)이 이 투영의 격자좌표(enu_origin_epsg5179)로 만들어졌다.
+# 측위를 같은 투영으로 내야 맵과 ENU 프레임이 일치한다(ECEF-ENU와는 자오선수렴 회전
+# +스케일로 어긋나 위치의존 m단위 오차 발생 — 검증 결과 실차 정합 실패의 근본원인).
+GRS80_A_M = 6378137.0
+GRS80_F = 1.0 / 298.257222101
+GRS80_E2 = GRS80_F * (2.0 - GRS80_F)
+TM5179_LAT0 = math.radians(38.0)
+TM5179_LON0 = math.radians(127.5)
+TM5179_K0 = 0.9996
+TM5179_X0 = 1000000.0
+TM5179_Y0 = 2000000.0
+
+
+def geodetic_to_tm5179(lat_deg, lon_deg):
+    """WGS84/GRS80 lat,lon(deg) -> EPSG:5179 easting,northing(m). Returns (x, y)."""
+    lat = math.radians(lat_deg)
+    lon = math.radians(lon_deg)
+    e2 = GRS80_E2
+    ep2 = e2 / (1.0 - e2)
+    a = GRS80_A_M
+    N = a / math.sqrt(1.0 - e2 * math.sin(lat) ** 2)
+    T = math.tan(lat) ** 2
+    C = ep2 * math.cos(lat) ** 2
+    A = (lon - TM5179_LON0) * math.cos(lat)
+
+    def meridian_arc(phi):
+        return a * (
+            (1 - e2 / 4 - 3 * e2 ** 2 / 64 - 5 * e2 ** 3 / 256) * phi
+            - (3 * e2 / 8 + 3 * e2 ** 2 / 32 + 45 * e2 ** 3 / 1024) * math.sin(2 * phi)
+            + (15 * e2 ** 2 / 256 + 45 * e2 ** 3 / 1024) * math.sin(4 * phi)
+            - (35 * e2 ** 3 / 3072) * math.sin(6 * phi)
+        )
+
+    M = meridian_arc(lat)
+    M0 = meridian_arc(TM5179_LAT0)
+    x = TM5179_X0 + TM5179_K0 * N * (
+        A + (1 - T + C) * A ** 3 / 6
+        + (5 - 18 * T + T ** 2 + 72 * C - 58 * ep2) * A ** 5 / 120
+    )
+    y = TM5179_Y0 + TM5179_K0 * (
+        M - M0 + N * math.tan(lat) * (
+            A ** 2 / 2 + (5 - T + 9 * C + 4 * C ** 2) * A ** 4 / 24
+            + (61 - 58 * T + T ** 2 + 600 * C - 330 * ep2) * A ** 6 / 720
+        )
+    )
+    return x, y
+
+
 class GpsEnuBridge(Node):
     def __init__(self):
         super().__init__('gps_enu_bridge')
@@ -68,13 +117,17 @@ class GpsEnuBridge(Node):
         self.declare_parameter('frame_id', 'map')
         self.declare_parameter('child_frame_id', 'base_link')
         self.declare_parameter('earth_radius_m', 6378137.0)
-        self.declare_parameter('coordinate_model', 'ecef_enu')
+        # 기본값 epsg5179 = HD맵과 동일 투영(hd_path map_offset_xy 기본값과 한 쌍).
+        # 배포는 common.yaml(gps_coordinate_model)이 주입. ecef_enu/equirectangular도 선택 가능.
+        self.declare_parameter('coordinate_model', 'epsg5179')
         self.declare_parameter('datum_lat', 35.8341190)
         self.declare_parameter('datum_lon', 128.6862139)
         self.declare_parameter('datum_alt', 0.0)
         self.declare_parameter('min_fix_status', int(NavSatStatus.STATUS_FIX))
         self.declare_parameter('require_known_covariance', True)
-        self.declare_parameter('min_horizontal_covariance_m2', 0.01)
+        # [2026-06-19] EKF가 비-RTK GPS 과신 방지: 측정 공분산 하한 0.01(σ0.1m)→3.0(σ≈1.7m).
+        #   정본=common.yaml gps_min_horizontal_covariance_m2(런치 주입, 노드 기본값과 동기).
+        self.declare_parameter('min_horizontal_covariance_m2', 3.0)
         self.declare_parameter('min_vertical_covariance_m2', 0.04)
         self.declare_parameter('default_horizontal_covariance_m2', 4.0)
         self.declare_parameter('default_vertical_covariance_m2', 9.0)
@@ -181,6 +234,14 @@ class GpsEnuBridge(Node):
                 self.datum_lon,
                 self.alt0_m,
             )
+
+        if self.coordinate_model == 'epsg5179':
+            # HD 맵과 동일 투영(EPSG:5179)으로 내고 datum 기준 상대좌표화.
+            # 맵도 EPSG:5179이므로 ego↔맵 차이는 순수 상수(datum의 격자좌표 - 맵원점)
+            # 가 되어 hd_path의 map_offset_xy로 위치의존 잔차 없이 완전 정합된다.
+            x, y = geodetic_to_tm5179(msg.latitude, msg.longitude)
+            x0, y0 = geodetic_to_tm5179(self.datum_lat, self.datum_lon)
+            return x - x0, y - y0, msg.altitude - self.alt0_m
 
         raise ValueError(f'Unsupported coordinate_model: {self.coordinate_model}')
 

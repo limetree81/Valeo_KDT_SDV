@@ -26,6 +26,7 @@ import rclpy
 from rclpy.node import Node
 
 from geometry_msgs.msg import PoseStamped, TransformStamped
+from nav_msgs.msg import Odometry
 from std_msgs.msg import Float32MultiArray
 from visualization_msgs.msg import Marker
 from tf2_ros import TransformBroadcaster
@@ -72,8 +73,12 @@ class SilVehicleSim(Node):
         self.v_cmd = 0.0
         self.delta_cmd = 0.0
         self.stop = False
+        self._v = 0.0   # last applied forward speed (m/s), for the wheel-odom stand-in
 
         self.ego_pub = self.create_publisher(PoseStamped, "/ego_pose", 10)
+        # Encoder stand-in so hd_path_node's longitudinal station dead-reckoning (item 3)
+        # closes in SIL. Perfect speed (no slip) -> station == true progress here.
+        self.odom_pub = self.create_publisher(Odometry, "/wheel/odom", 10)
         self.marker_pub = self.create_publisher(Marker, "/ego_marker", 10)
         self.tf_broadcaster = TransformBroadcaster(self)
         self.create_subscription(Float32MultiArray, "/path_tracker/cmd", self._on_cmd, 10)
@@ -100,6 +105,7 @@ class SilVehicleSim(Node):
 
     def _step(self):
         v = 0.0 if self.stop else self.v_cmd
+        self._v = v
         self.x, self.y, self.theta = bicycle_model.integrate(
             self.x, self.y, self.theta, v, self.delta_cmd, self.wheelbase_m, self.dt
         )
@@ -117,6 +123,15 @@ class SilVehicleSim(Node):
         pose.pose.orientation.z = z
         pose.pose.orientation.w = w
         self.ego_pub.publish(pose)
+
+        odom = Odometry()
+        odom.header.stamp = now
+        odom.header.frame_id = "odom"
+        odom.child_frame_id = self.base_frame
+        odom.pose.pose.position.x = self.x   # integrated pose (encoder stand-in);
+        odom.pose.pose.position.y = self.y   # hd_path station DR uses position delta
+        odom.twist.twist.linear.x = self._v  # forward speed (sign of motion)
+        self.odom_pub.publish(odom)
 
         tf = TransformStamped()
         tf.header.stamp = now

@@ -79,23 +79,26 @@ def test_scan_recovers_after_restore():
 
 def test_behavior_obstacle_to_nudge_then_resume():
     b = BehaviorFSM()
-    assert b.update(obstacle_present=True, nudge_possible=True) == "OBSTACLE_STOP"
-    assert b.update(obstacle_present=True, nudge_possible=True) == "NUDGE"
-    assert b.update(obstacle_present=False) == "RESUME"
-    assert b.update(obstacle_present=False) == "LANE_FOLLOW"
+    assert b.update(obstacle_present=False, obstacle_candidate=True,
+                    nudge_possible=True) == "OBSTACLE_STOP"
+    assert b.update(obstacle_present=False, obstacle_candidate=True,
+                    nudge_possible=True) == "NUDGE"
+    assert b.update(obstacle_present=False, obstacle_candidate=False) == "RESUME"
+    assert b.update(obstacle_present=False, obstacle_candidate=False) == "LANE_FOLLOW"
 
 
 def test_behavior_overtake_when_opposite_clear():
     b = BehaviorFSM()
-    assert b.update(obstacle_present=True, opposite_lane_clear=True) == "OBSTACLE_STOP"
-    assert b.update(obstacle_present=True, opposite_lane_clear=True) == "OVERTAKE"
+    assert b.update(obstacle_candidate=True, opposite_lane_clear=True) == "OBSTACLE_STOP"
+    assert b.update(obstacle_candidate=True, opposite_lane_clear=True) == "OVERTAKE"
 
 
 def test_behavior_stop_and_wait_when_uncertain():
     b = BehaviorFSM()
-    b.update(obstacle_present=True)
+    b.update(obstacle_candidate=True)
     # obstacle present, no nudge, opposite not clear -> hold OBSTACLE_STOP
-    assert b.update(obstacle_present=True, nudge_possible=False, opposite_lane_clear=False) == "OBSTACLE_STOP"
+    assert b.update(obstacle_candidate=True, nudge_possible=False,
+                    opposite_lane_clear=False) == "OBSTACLE_STOP"
 
 
 def test_behavior_unknown_input_holds():
@@ -106,8 +109,8 @@ def test_behavior_unknown_input_holds():
 def test_behavior_nudge_full_cycle_with_executor_status():
     """기동 중에는 게이트 미러(False)가 아니라 실행기 진행도가 전이 근거."""
     b = BehaviorFSM()
-    assert b.update(obstacle_present=True, nudge_possible=True) == "OBSTACLE_STOP"
-    assert b.update(obstacle_present=True, nudge_possible=True) == "NUDGE"
+    assert b.update(obstacle_candidate=True, nudge_possible=True) == "OBSTACLE_STOP"
+    assert b.update(obstacle_candidate=True, nudge_possible=True) == "NUDGE"
     # 게이트가 버블 모드로 바뀌어 미러가 False여도 PASS 중에는 NUDGE 유지
     assert b.update(obstacle_present=False, maneuver_status="PASS") == "NUDGE"
     assert b.update(obstacle_present=False, maneuver_status="RETURN") == "RESUME"
@@ -119,16 +122,16 @@ def test_behavior_nudge_full_cycle_with_executor_status():
 def test_behavior_bubble_abort_is_debounced():
     """PASS 중 버블 정지(미러 True)는 2회 연속이어야 기동 중단."""
     b = BehaviorFSM()
-    b.update(obstacle_present=True, nudge_possible=True)             # OBSTACLE_STOP
-    b.update(obstacle_present=True, nudge_possible=True)             # NUDGE
+    b.update(obstacle_candidate=True, nudge_possible=True)           # OBSTACLE_STOP
+    b.update(obstacle_candidate=True, nudge_possible=True)           # NUDGE
     assert b.update(obstacle_present=True, maneuver_status="PASS") == "NUDGE"   # 1회: 유지
     assert b.update(obstacle_present=True, maneuver_status="PASS") == "OBSTACLE_STOP"  # 2회: 중단
 
 
 def test_behavior_overtake_uses_same_completion_path():
     b = BehaviorFSM()
-    assert b.update(obstacle_present=True, opposite_lane_clear=True) == "OBSTACLE_STOP"
-    assert b.update(obstacle_present=True, opposite_lane_clear=True) == "OVERTAKE"
+    assert b.update(obstacle_candidate=True, opposite_lane_clear=True) == "OBSTACLE_STOP"
+    assert b.update(obstacle_candidate=True, opposite_lane_clear=True) == "OVERTAKE"
     assert b.update(obstacle_present=False, maneuver_status="PASS") == "OVERTAKE"
     assert b.update(obstacle_present=False, maneuver_status="DONE") == "RESUME"
     assert b.update(obstacle_present=False, maneuver_status="DONE") == "LANE_FOLLOW"
@@ -164,10 +167,10 @@ def node(ros_context, tmp_path):
 
 def test_obstacle_input_drives_behavior(node):
     n, _ = node
-    n._on_obstacle(Bool(data=True))   # gate says: obstacle stop active
+    n._on_candidate(Bool(data=True))  # gate says: maneuver candidate ahead
     n._evaluate()
     assert n._behaviors[-1] == "OBSTACLE_STOP"
-    n._on_obstacle(Bool(data=False))  # gate released
+    n._on_candidate(Bool(data=False))  # candidate cleared
     n._evaluate()
     assert n._behaviors[-1] == "RESUME"
     n._evaluate()
@@ -176,10 +179,10 @@ def test_obstacle_input_drives_behavior(node):
 
 def test_stale_obstacle_input_holds_state(node):
     n, _ = node
-    n._on_obstacle(Bool(data=True))
+    n._on_candidate(Bool(data=True))
     n._evaluate()
     assert n._behaviors[-1] == "OBSTACLE_STOP"
-    n._last_obstacle_t -= 10.0        # input goes stale -> unknown -> hold
+    n._last_candidate_t -= 10.0       # input goes stale -> unknown -> hold
     n._evaluate()
     assert n._behaviors[-1] == "OBSTACLE_STOP"
 

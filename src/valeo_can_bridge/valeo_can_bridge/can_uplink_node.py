@@ -100,6 +100,7 @@ class CanUplinkNode(Node):
         self._infer_latency_ms = None
         self._last_class_id = None
         self._detection_distance_m = None   # float, meters
+        self._detection_angle_deg = None    # float, deg (yolo data[2])
         self._detection_confidence = None   # float, 0..100 %
         self._detection_fail_safe = None    # int, 1..4 (mode_level; mapping TBD)
         self._lidar_last_seen = None        # /lidar_obstacles 마지막 수신(0x100 하트비트 생존)
@@ -111,6 +112,9 @@ class CanUplinkNode(Node):
         self._ego_pose = None       # (x_m, y_m, yaw_deg) from /ego_pose
         self._route_progress_m = None  # /route_progress (m)
         self._path_error_m = None   # /path_error (m); DBC Path_Error is in mm
+        self._lane_dev_m = None     # /lane/center_deviation (m, signed; +우드리프트) -> 0x10A Loc_Lane_Dev(mm)
+        self._lane_last_seen = None  # /lane 마지막 수신 시각(신선도; stale이면 0x10A 미송신=UI no data)
+        self._lane_fresh_timeout_s = 0.5  # lane 20Hz·fusion hold 0.3s보다 여유
         self._behavior_state = None  # /behavior_state name (behavior_fsm_node)
         # DBC VAL_ Behavior_Mode: name -> code (never hand-copied).
         self._behavior_code = {}
@@ -130,6 +134,7 @@ class CanUplinkNode(Node):
             "Ego_Pose": self._build_ego_pose,
             "Route_Status": self._build_route_status,
             "Behavior_State": self._build_behavior_state,
+            "Localization_Status": self._build_localization_status,
         }
         # 0x1FF는 이벤트 프레임(GenMsgCycleTime 0) — 주기 송신이 아니라
         # /fail_safe_event 수신 즉시 1회 송신한다(아래 _on_fail_safe_event).
@@ -157,6 +162,8 @@ class CanUplinkNode(Node):
         self.create_subscription(PoseStamped, "/ego_pose", self._on_ego_pose, 10)
         self.create_subscription(Float32, "/route_progress", self._on_route_progress, 10)
         self.create_subscription(Float32, "/path_error", self._on_path_error, 10)
+        # 라즈베리(Pi5) 차선편차: lane_fusion_node가 Pi UDP를 받아 발행 -> 0x10A로 UI 중계.
+        self.create_subscription(Float32, "/lane/center_deviation", self._on_lane_dev, 10)
         self.create_subscription(String, "/behavior_state", self._on_behavior_state, 10)
         self.create_subscription(DiagnosticStatus, "/fail_safe_event",
                                  self._on_fail_safe_event, 10)
@@ -204,11 +211,12 @@ class CanUplinkNode(Node):
         return (now - self._lidar_last_seen).nanoseconds * 1e-9 <= self._lidar_hb_timeout_s
 
     def _on_detections(self, msg: Float32MultiArray):
-        # layout: [class_id, distance_m, 0.0(angle), confidence, mode_level, latency]
+        # layout: [class_id, distance_m, angle_deg, confidence, mode_level, latency]
         if len(msg.data) < 5:
             return
         self._last_class_id = int(msg.data[0])
         self._detection_distance_m = float(msg.data[1])
+        self._detection_angle_deg = float(msg.data[2])
         self._detection_confidence = float(msg.data[3])
         level = int(msg.data[4])
         self._detection_fail_safe = max(1, min(4, level)) if level >= 1 else 1
@@ -249,6 +257,10 @@ class CanUplinkNode(Node):
 
     def _on_path_error(self, msg: Float32):
         self._path_error_m = msg.data
+
+    def _on_lane_dev(self, msg: Float32):
+        self._lane_dev_m = msg.data
+        self._lane_last_seen = self.get_clock().now()
 
     def _on_behavior_state(self, msg: String):
         self._behavior_state = msg.data
@@ -328,7 +340,7 @@ class CanUplinkNode(Node):
             sig = self.codec.zeros("Obstacle_Detection")
             sig["Class_Id"] = self._last_class_id or 0
             sig["Obstacle_Distance"] = self._detection_distance_m
-            sig["Obstacle_Angle"] = 0.0  # YOLO 소스 없음, 하드코딩 0
+            sig["Obstacle_Angle"] = self._detection_angle_deg or 0.0  # yolo data[2] 단안 방위
             sig["Confidence"] = (self._detection_confidence or 0.0) * 100.0  # 0~1 → 0~100%
             sig["Fail_Safe_Level"] = self._detection_fail_safe or 1  # 1=heavy,2=light,3=LiDAR_only
             return sig
@@ -368,7 +380,16 @@ class CanUplinkNode(Node):
         self._tx_bits = 0
         self._tx_attempts = 0
         self._tx_failures = 0
-        return sig  # Session_Rate/Pi5_Status/Camera_Status: no data (0)
+        # Pi5_Status (DBC VAL_ 259: 0 No_Data/1 Online/2 Timeout/3 Error).
+        #   Pi5는 차선거리를 UDP(9001/9002)로 lane_fusion에 보내고 그게 /lane/center_deviation
+        #   으로 나온다. 그 신선도를 Pi 생존 프록시로 사용: 미수신=No_Data, 신선=Online,
+        #   받다가 끊김=Timeout. (★ Online이 되려면 Pi가 실제로 송신해야 함 = 리포트 ②)
+        if self._lane_last_seen is None:
+            sig["Pi5_Status"] = 0  # No_Data
+        else:
+            lane_age = (now - self._lane_last_seen).nanoseconds * 1e-9
+            sig["Pi5_Status"] = 1 if lane_age <= self._lane_fresh_timeout_s else 2  # Online/Timeout
+        return sig  # Session_Rate/Camera_Status: no data (0)
 
     def _build_hardware_info(self):
         hw = self._jetson_hardware
@@ -431,6 +452,25 @@ class CanUplinkNode(Node):
         sig = self.codec.zeros("Behavior_State")
         sig["Behavior_Mode"] = code
         return sig
+
+    def _build_localization_status(self):
+        """0x10A — 라즈베리(Pi5) 차선편차 + alive 카운터를 PC_UI로 중계.
+
+        /lane/center_deviation(m, +우드리프트)을 Loc_Lane_Dev(mm)로, Loc_Counter를
+        매 송신마다 증가(0..255)시켜 UI가 '데이터 살아있음'을 판정한다. lane 수신 전엔
+        값을 지어내지 않고 미송신(None). Loc_Mode/Loc_Quality(측위 소스/품질)는 UI 의미
+        합의 전이라 0 placeholder로 둔다(이번 범위=lane+alive).
+        """
+        if self._lane_dev_m is None or self._lane_last_seen is None:
+            return None
+        # lane이 stale(Pi 무송신/끊김)이면 미송신 -> Loc_Counter 멈춤 -> UI가 'no data' 정확 판정.
+        # (lane_fusion도 무데이터시 발행을 멈추므로 동일 의미.) 끊긴 값을 살아있는 척 보내지 않는다.
+        age_s = (self.get_clock().now() - self._lane_last_seen).nanoseconds * 1e-9
+        if age_s > self._lane_fresh_timeout_s:
+            return None
+        sig = self.codec.zeros("Localization_Status")
+        sig["Loc_Lane_Dev"] = _clamp(-32768, 32767, self._lane_dev_m * 1000.0)
+        return sig  # Loc_Counter: 송신 루프가 자동 증가 / Loc_Mode·Loc_Quality: 소스 미정 -> 0 placeholder
 
     # --- transmit ----------------------------------------------------------
 

@@ -5,9 +5,9 @@ Implements the report §3.5.2 "운영모드 상태기계 + MRM":
   - Operating mode: NORMAL(Heavy) -> LIGHT(overload) -> LIDAR_ONLY -> STOP,
     driven by GPU/inference load (with hysteresis + cooldown) and sensor health.
   - Behavior:      LANE_FOLLOW -> OBSTACLE_STOP -> NUDGE/OVERTAKE -> RESUME.
-    Obstacle input = /obstacle_stop_active (Bool, obstacle_reaction_node 게이트
-    상태 미러링 — 임계/히스테리시스는 게이트가 단독 소유, 여기서 중복 판정하지
-    않는다). NUDGE/OVERTAKE 전이 입력 = /maneuver/nudge_possible,
+    Obstacle input = /maneuver/candidate_active (Bool, 정지거리보다 앞에서 회피
+    검토를 시작할 전방 장애물 후보) + /obstacle_stop_active (Bool, 실제 정지/버블
+    게이트 상태 미러링). NUDGE/OVERTAKE 전이 입력 = /maneuver/nudge_possible,
     /maneuver/opposite_clear (게이트의 측방 회랑 판정, 2026-06-11 연결),
     기동 진행/완료 = /maneuver/status (pure_pursuit 실행기). 입력이 두절이면
     None -> 정지-대기(pivot 결정: "불확실하면 정지-대기")가 기본 동작이다.
@@ -154,19 +154,21 @@ class BehaviorFSM:
         # 잔상 stop_active=True로 기동을 오중단하지 않도록 2회 연속을 요구한다.
         self._abort_streak = 0
 
-    def update(self, obstacle_present=None, opposite_lane_clear=None,
-               nudge_possible=None, maneuver_status=None):
+    def update(self, obstacle_present=None, obstacle_candidate=None,
+               opposite_lane_clear=None, nudge_possible=None,
+               maneuver_status=None):
+        obstacle_or_candidate = obstacle_present or obstacle_candidate
         if self.state == "RESUME":
             if maneuver_status not in ("PASS", "RETURN"):  # 복귀 램프 끝/실행기 없음
                 self.state = "LANE_FOLLOW"
             return self.state
         if self.state == "LANE_FOLLOW":
-            if obstacle_present:  # None(unknown) -> hold (no fabrication)
+            if obstacle_or_candidate:  # None(unknown) -> hold (no fabrication)
                 self.state = "OBSTACLE_STOP"
         elif self.state == "OBSTACLE_STOP":
-            if obstacle_present is None:
+            if obstacle_present is None and obstacle_candidate is None:
                 return self.state  # unknown -> hold
-            if not obstacle_present:
+            if not obstacle_or_candidate:
                 self.state = "RESUME"
             elif nudge_possible:
                 self.state = "NUDGE"
@@ -249,6 +251,8 @@ class BehaviorFsmNode(Node):
         self._sensor_state = {}
         self._obstacle_stop_active = None
         self._last_obstacle_t = None
+        self._maneuver_candidate = None
+        self._last_candidate_t = None
         # 회피 기동 입력 (게이트 판정 + 실행기 진행 상태) — 2026-06-11 연결.
         self._nudge_possible = None
         self._last_nudge_t = None
@@ -266,6 +270,7 @@ class BehaviorFsmNode(Node):
         self.create_subscription(LaserScan, "/scan", self._on_scan, 10)
         self.create_subscription(Image, g("camera_topic"), self._on_camera, 10)
         self.create_subscription(Bool, "/obstacle_stop_active", self._on_obstacle, 10)
+        self.create_subscription(Bool, "/maneuver/candidate_active", self._on_candidate, 10)
         self.create_subscription(Bool, "/maneuver/nudge_possible", self._on_nudge, 10)
         self.create_subscription(Bool, "/maneuver/opposite_clear", self._on_opp, 10)
         self.create_subscription(String, "/maneuver/status", self._on_mnv_status, 10)
@@ -315,6 +320,10 @@ class BehaviorFsmNode(Node):
     def _on_obstacle(self, msg: Bool):
         self._obstacle_stop_active = bool(msg.data)
         self._last_obstacle_t = self._now_s()
+
+    def _on_candidate(self, msg: Bool):
+        self._maneuver_candidate = bool(msg.data)
+        self._last_candidate_t = self._now_s()
 
     def _on_nudge(self, msg: Bool):
         self._nudge_possible = bool(msg.data)
@@ -387,6 +396,7 @@ class BehaviorFsmNode(Node):
 
         behavior = self.behavior_fsm.update(
             obstacle_present=fresh(self._obstacle_stop_active, self._last_obstacle_t),
+            obstacle_candidate=fresh(self._maneuver_candidate, self._last_candidate_t),
             nudge_possible=fresh(self._nudge_possible, self._last_nudge_t),
             opposite_lane_clear=fresh(self._opposite_clear, self._last_opp_t),
             maneuver_status=fresh(self._maneuver_status, self._last_mnv_t),

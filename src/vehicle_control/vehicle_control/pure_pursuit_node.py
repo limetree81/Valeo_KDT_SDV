@@ -19,8 +19,10 @@ invented:
 Also publishes cross-track error on /path_error (Float32, metres; the source
 for 0x102 Path_Error in mm). Acts only when an ego pose actually arrives
 (SIL: sil_vehicle_sim, 실차: odom_to_ego_node). Longitudinal = goal-approach
-linear decel ramp; lateral residual = optional PID trim on cte (default 0 =
-pure PP). Geometry is in pure_pursuit.py and is unit-tested without ROS.
+linear decel ramp. Lateral = Pure Pursuit, plus an optional Stanley-style heading
+term (heading_gain) and an optional camera lane-follow that shifts the look-ahead
+target onto the lane centre via lane_dev (replaces the removed ego-snap and the
+steering P-trim). Geometry is in pure_pursuit.py and is unit-tested without ROS.
 """
 
 import bisect
@@ -53,6 +55,39 @@ def yaw_from_quat(q):
 def command_steer_deg(delta_rad):
     """Convert internal bicycle steering (+left) to vehicle command (-left)."""
     return -math.degrees(delta_rad)
+
+
+def wrap_pi(a):
+    """Wrap an angle to (-pi, pi]."""
+    return math.atan2(math.sin(a), math.cos(a))
+
+
+def heading_error(path_tangent_rad, ego_yaw_rad):
+    """Stanley-style heading error = (path tangent - ego heading), wrapped.
+
+    Positive when the path heads to the LEFT of the current heading (CCW), which
+    is the same direction as positive internal steering (+left). So adding
+    ``gain * heading_error`` to the internal delta turns the vehicle toward the
+    path heading. Sign is unit-tested (test_pure_pursuit).
+    """
+    return wrap_pi(path_tangent_rad - ego_yaw_rad)
+
+
+def lateral_lane_offset(lane_dev, lane_dev_sign, prev_offset, alpha, max_m):
+    """Low-passed lateral shift (m, path LEFT-normal +) for the look-ahead target.
+
+    ``lane_pos_left = lane_dev_sign * lane_dev`` is the vehicle's lateral position
+    relative to the camera lane centre in the left-positive convention (field-
+    confirmed on this hardware: a RIGHT drift reads lane_dev<0, and lane_dev_sign
+    +1 -> lane_pos_left<0 = vehicle is right of centre). We shift the target by the
+    OPPOSITE amount (``-lane_pos_left``) so a right-drifting vehicle aims left and
+    Pure Pursuit steers left back to centre (negative feedback). Clamped to
+    ``max_m`` and first-order low-passed with ``alpha`` toward that target. Pure
+    function so the sign is unit-tested without a camera (none in SIL).
+    """
+    lane_pos_left = lane_dev_sign * lane_dev
+    target = max(-max_m, min(max_m, -lane_pos_left))
+    return prev_offset + alpha * (target - prev_offset)
 
 
 def project_ego_cached(path, arclen, ex, ey):
@@ -167,6 +202,10 @@ class PurePursuitNode(Node):
         self.declare_parameter("wheelbase_m", 0.61)
         # [실측] 등가 조향각 한계 11 deg (common.yaml max_steer_deg와 동기).
         self.declare_parameter("max_steer_deg", 11.0)
+        # Optional asymmetric limits. Internal bicycle steering convention is
+        # left positive / right negative; CAN command sign is converted later.
+        self.declare_parameter("max_steer_left_deg", 11.0)
+        self.declare_parameter("max_steer_right_deg", 11.0)
 
         # --- goal stop / approach ---
         # No doc value for the stop radius -> param. 0.3 m is a low-speed stop
@@ -206,14 +245,23 @@ class PurePursuitNode(Node):
         # ego pose publisher does not exist yet -> node idles until it arrives.
         self.declare_parameter("ego_pose_topic", "/ego_pose")
 
-        # --- lateral vision correction hook (OFF by default) ---
-        # lane_fusion is not implemented; /lane/center_deviation is its planned
-        # output (docs/project-report.md). Keep off until it exists. When on, a
-        # lateral bias is added to steering. Units/sign of the deviation are
-        # UNVERIFIED (lane_fusion 미구현) -> treat as metres, confirm later.
-        self.declare_parameter("use_lane_correction", False)
+        # --- heading-error term (Stanley류, item 7) ---
+        # 내부조향에 heading_gain·(경로접선 − 현재헤딩)을 더해 차를 경로 방향에 정렬시킨다.
+        # 차선이 끊겨도(횡보정 쉬는 동안) 경로 정렬을 유지한다. 기본 0.0 = 기존 검증된 순수
+        # PP 동작 불변. 부호는 단위테스트(test_pure_pursuit)로 잠금, 실차 전 SIL 확인.
+        self.declare_parameter("heading_gain", 0.0)   # rad per rad (dimensionless)
+
+        # --- lateral lane-follow (item 2; ego-snap·조향 P트림을 대체) ---
+        # lane_fusion_node가 /lane/center_deviation(metres, signed)을 발행한다(실차 수신 확인
+        # 2026-06-17). lane_dev로 lookahead 타깃을 경로 좌법선 방향으로 횡시프트해 차로중심을
+        # 추종한다(측위를 옮기지 않음). 부호 lane_dev_sign은 실차확정값(common.yaml). 차선
+        # stale이면 보정 0으로 감쇠하고 heading항+PP로 정렬 유지(item 8).
+        self.declare_parameter("lane_follow_enable", False)   # ★기본 OFF(설정이 켠다)
         self.declare_parameter("lane_center_deviation_topic", "/lane/center_deviation")
-        self.declare_parameter("lane_correction_gain", 0.0)  # rad per m; 0 = inert until tuned
+        self.declare_parameter("lane_dev_sign", 1.0)          # raw lane_dev → 좌+ 위치(실차확정)
+        self.declare_parameter("lane_offset_max_m", 1.0)      # 횡시프트 클램프(m)
+        self.declare_parameter("lane_offset_alpha", 0.2)      # 횡시프트 저역통과(0~1)
+        self.declare_parameter("lane_gap_warn_s", 1.5)        # 차선 끊김 경고 임계(s)
         self.declare_parameter("lane_dev_timeout_s", 0.5)
 
         self.lookahead_gain = float(self.get_parameter("lookahead_gain").value)
@@ -223,6 +271,12 @@ class PurePursuitNode(Node):
         self.target_speed_mps = float(self.get_parameter("target_speed_mps").value)
         self.wheelbase_m = float(self.get_parameter("wheelbase_m").value)
         self.max_steer_rad = math.radians(float(self.get_parameter("max_steer_deg").value))
+        self.max_steer_left_rad = math.radians(
+            float(self.get_parameter("max_steer_left_deg").value)
+        )
+        self.max_steer_right_rad = math.radians(
+            float(self.get_parameter("max_steer_right_deg").value)
+        )
         self.goal_radius = float(self.get_parameter("goal_radius").value)
         self.slow_radius_m = float(self.get_parameter("slow_radius_m").value)
         self.min_speed_mps = float(self.get_parameter("min_speed_mps").value)
@@ -232,8 +286,12 @@ class PurePursuitNode(Node):
         self.cte_i_limit = float(self.get_parameter("cte_i_limit").value)
         self.control_rate_hz = float(self.get_parameter("control_rate_hz").value)
         self.ego_pose_topic = self.get_parameter("ego_pose_topic").value
-        self.use_lane_correction = bool(self.get_parameter("use_lane_correction").value)
-        self.lane_correction_gain = float(self.get_parameter("lane_correction_gain").value)
+        self.heading_gain = float(self.get_parameter("heading_gain").value)
+        self.lane_follow_enable = bool(self.get_parameter("lane_follow_enable").value)
+        self.lane_dev_sign = float(self.get_parameter("lane_dev_sign").value)
+        self.lane_offset_max_m = float(self.get_parameter("lane_offset_max_m").value)
+        self.lane_offset_alpha = float(self.get_parameter("lane_offset_alpha").value)
+        self.lane_gap_warn_s = float(self.get_parameter("lane_gap_warn_s").value)
         self.lane_dev_timeout_s = float(self.get_parameter("lane_dev_timeout_s").value)
         self.maneuver_side = str(self.get_parameter("maneuver_side").value)
         self.maneuver_nudge_offset_m = float(self.get_parameter("maneuver_nudge_offset_m").value)
@@ -251,8 +309,10 @@ class PurePursuitNode(Node):
         self.ego = None      # (x, y, yaw)
         self.goal = None     # (x, y), explicit /goal_pose if provided
         self._goal_cancelled = False  # /goal_cancel latch: command STOP until a new goal
-        self.lane_dev = None  # metres, signed (only if correction enabled)
+        self.lane_dev = None  # metres, signed (only if lane-follow enabled)
         self._last_lane_time = None
+        self._lane_offset = 0.0   # low-passed lateral target shift (m, path left-normal +)
+        self._last_gap_warn = None  # throttle for the prolonged lane-gap warning
         self._cte_integral = 0.0  # m*s (PID residual)
         self._cte_prev = None     # m, for the derivative term
         self._behavior = None       # /behavior_state 최신값
@@ -271,18 +331,19 @@ class PurePursuitNode(Node):
         self.create_subscription(Bool, "/goal_cancel", self._on_goal_cancel, 10)
         self.create_subscription(String, "/behavior_state", self._on_behavior, 10)
         self.create_subscription(Float32, "/obstacle_distance", self._on_obstacle_distance, 10)
-        if self.use_lane_correction:
+        if self.lane_follow_enable:
             topic = self.get_parameter("lane_center_deviation_topic").value
             self.create_subscription(Float32, topic, self._on_lane, 10)
-            self.get_logger().info("lane correction ON, subscribing %s" % topic)
+            self.get_logger().info("lane-follow ON (target shift), subscribing %s" % topic)
 
         period = 1.0 / self.control_rate_hz if self.control_rate_hz > 0 else 0.05
         self.create_timer(period, self._tick)
         self.get_logger().info(
-            "pure_pursuit_node up: wheelbase=%.3f m, max_steer=%.1f deg, "
+            "pure_pursuit_node up: wheelbase=%.3f m, max_steer(L/R)=%.1f/%.1f deg, "
             "target_speed=%.3f m/s, slow_radius=%.1f m, ego_topic=%s"
-            % (self.wheelbase_m, math.degrees(self.max_steer_rad),
-               self.target_speed_mps, self.slow_radius_m, self.ego_pose_topic)
+            % (self.wheelbase_m, math.degrees(self.max_steer_left_rad),
+               math.degrees(self.max_steer_right_rad), self.target_speed_mps,
+               self.slow_radius_m, self.ego_pose_topic)
         )
 
     # ----- callbacks -----
@@ -478,7 +539,30 @@ class PurePursuitNode(Node):
             select_forward_target(self.path, self._path_s, proj["arclen"], ld,
                                   ex, ey, eyaw)
         )
+        # --- lateral lane-follow (item 2): shift the look-ahead target onto the
+        #     camera lane centre. Replaces the removed ego-snap (odom_to_ego) and the
+        #     steering P-trim. Stale/disabled -> decay the shift to 0 (item 8) so a
+        #     stale bias is never held; heading term + PP keep the path alignment.
+        lane_fresh = (
+            self._last_lane_time is not None
+            and (self.get_clock().now() - self._last_lane_time).nanoseconds * 1e-9
+            <= self.lane_dev_timeout_s
+        )
+        if self.lane_follow_enable and self.lane_dev is not None and lane_fresh:
+            self._lane_offset = lateral_lane_offset(
+                self.lane_dev, self.lane_dev_sign, self._lane_offset,
+                self.lane_offset_alpha, self.lane_offset_max_m)
+            self._last_gap_warn = None
+        else:
+            self._lane_offset += self.lane_offset_alpha * (0.0 - self._lane_offset)
+            if self.lane_follow_enable:
+                self._warn_lane_gap()
+        if abs(self._lane_offset) > 1e-6:
+            nx, ny = self._target_left_normal(target_station)
+            target = (target[0] + nx * self._lane_offset, target[1] + ny * self._lane_offset)
+
         kappa, alpha = pp.pursuit_curvature(ex, ey, eyaw, target[0], target[1], ld)
+        heading_term = 0.0
         # Target-behind guard: when |alpha| > 90 deg the look-ahead point has fallen
         # behind the vehicle (large heading error) and the pursuit law
         # kappa = 2*sin(alpha)/Ld degenerates -> 0 at 180 deg, so the vehicle drives
@@ -487,9 +571,16 @@ class PurePursuitNode(Node):
         # vs drives off; 90/135 deg and lateral offset cases unchanged). Reproduces the
         # field "180 deg heading flip -> went straight" failure.
         if abs(alpha) > math.pi / 2.0:
-            delta = math.copysign(self.max_steer_rad, alpha)
+            limit = self.max_steer_left_rad if alpha > 0.0 else self.max_steer_right_rad
+            delta = math.copysign(limit, alpha)
         else:
             delta = pp.steering_angle(kappa, self.wheelbase_m)
+            # heading-error term (item 7, Stanley류): align to the path tangent so the
+            # vehicle stays on the route heading even across lane gaps. gain 0 = pure PP.
+            if self.heading_gain != 0.0:
+                heading_term = self.heading_gain * heading_error(
+                    self._path_tangent_at(proj["seg"]), eyaw)
+                delta += heading_term
         pp_delta = delta
         pid_trim = 0.0
 
@@ -507,17 +598,7 @@ class PurePursuitNode(Node):
                         + self.cte_kd * d_cte)
             delta -= pid_trim
 
-        lane_trim = 0.0
-        lane_fresh = (
-            self._last_lane_time is not None
-            and (self.get_clock().now() - self._last_lane_time).nanoseconds * 1e-9
-            <= self.lane_dev_timeout_s
-        )
-        if self.use_lane_correction and self.lane_dev is not None and lane_fresh:
-            lane_trim = self.lane_correction_gain * self.lane_dev
-            delta += lane_trim
-
-        delta = pp.clamp_steer(delta, self.max_steer_rad)
+        delta = max(-self.max_steer_right_rad, min(self.max_steer_left_rad, delta))
         steer_cmd_deg = command_steer_deg(delta)
         self._publish_cmd(v_cmd, steer_cmd_deg, DRIVING_STATE_AUTONOMOUS)
         self._publish_debug({
@@ -536,11 +617,49 @@ class PurePursuitNode(Node):
             "pp_steer_deg": command_steer_deg(pp_delta),
             "pp_steer_internal_deg": math.degrees(pp_delta),
             "pid_trim_deg": math.degrees(pid_trim),
-            "lane_trim_deg": math.degrees(lane_trim),
+            "heading_term_deg": math.degrees(heading_term),
+            "lane_offset_m": self._lane_offset,
+            "lane_fresh": lane_fresh,
             "final_steer_deg": steer_cmd_deg,
             "final_steer_internal_deg": math.degrees(delta),
             "maneuver_phase": self._mnv_phase,
         })
+
+    def _path_tangent_at(self, seg):
+        """Yaw (rad) of the active path tangent at segment index ``seg``."""
+        p = self.path
+        i = max(0, min(int(seg), len(p) - 2))
+        ax, ay = p[i]
+        bx, by = p[i + 1]
+        return math.atan2(by - ay, bx - ax)
+
+    def _target_left_normal(self, station):
+        """Unit LEFT normal (nx, ny) of the active path at arc-length ``station``."""
+        p, s = self.path, self._path_s
+        i = max(0, min(bisect.bisect_right(s, station) - 1, len(p) - 2))
+        ax, ay = p[i]
+        bx, by = p[i + 1]
+        dx, dy = bx - ax, by - ay
+        n = math.hypot(dx, dy)
+        if n == 0.0:
+            return 0.0, 0.0
+        return -dy / n, dx / n   # left normal of the unit tangent
+
+    def _warn_lane_gap(self):
+        """Throttled warning when the lane feed has been stale beyond the threshold."""
+        if self._last_lane_time is None:
+            return  # never received a lane yet (just after launch) -> stay quiet
+        now = self.get_clock().now()
+        gap = (now - self._last_lane_time).nanoseconds * 1e-9
+        if gap < self.lane_gap_warn_s:
+            return
+        if (self._last_gap_warn is not None
+                and (now - self._last_gap_warn).nanoseconds * 1e-9 < 2.0):
+            return  # 2 s throttle
+        self._last_gap_warn = now
+        self.get_logger().warn(
+            "lane gap %.1fs > %.1fs: 횡보정 보류, heading항+PP로 경로정렬 유지" %
+            (gap, self.lane_gap_warn_s))
 
     def _publish_cmd(self, speed_mps, steering_deg, driving_state):
         msg = Float32MultiArray()

@@ -50,6 +50,29 @@ def test_realtime_kpi_carries_real_latency(node_and_rx):
     assert dec["Gpu_Usage"] == 0 and dec["CPU_Usage"] == 0  # no data -> 0
 
 
+def test_localization_status_not_sent_without_lane_data(node_and_rx):
+    n, rx, _ = node_and_rx
+    # /lane/center_deviation 미수신 -> 0x10A 값 지어내지 않고 미송신.
+    assert n._try_send("Localization_Status") is False
+    assert rx.recv(timeout=0.2) is None
+
+
+def test_localization_status_relays_raspberry_lane_dev(node_and_rx):
+    n, rx, c = node_and_rx
+    # 라즈베리(Pi5) 차선편차 0.16 m -> 0x10A Loc_Lane_Dev 160 mm + alive 카운터.
+    n._on_lane_dev(Float32(data=0.16))
+    assert n._try_send("Localization_Status") is True
+    msg = rx.recv(timeout=1.0)
+    assert msg is not None and msg.arbitration_id == 0x10A
+    _, dec = c.decode(0x10A, msg.data)
+    assert dec["Loc_Lane_Dev"] == 160
+    # 두 번째 송신에서 alive 카운터 증가 = UI가 '데이터 살아있음' 판정.
+    first = dec["Loc_Counter"]
+    assert n._try_send("Localization_Status") is True
+    msg2 = rx.recv(timeout=1.0)
+    assert c.decode(0x10A, msg2.data)[1]["Loc_Counter"] == (first + 1) & 0xFF
+
+
 def test_vehicle_status_carries_real_speed(node_and_rx):
     n, rx, c = node_and_rx
     odom = Odometry(); odom.twist.twist.linear.x = 0.53
@@ -100,6 +123,16 @@ def test_system_resource_bus_load_and_loss(node_and_rx):
     sig2 = n._build_system_resource()
     assert 0 <= sig2["Bus_Load"] <= 100
     assert sig2["Can_Loss_Rate"] == pytest.approx(5.0, abs=0.01)  # 5/100 = 5%
+
+
+def test_pi5_status_reflects_lane_liveness(node_and_rx):
+    n, _rx, _c = node_and_rx
+    n._jetson_system = {"ram_percent": 40.0, "swap_percent": 0.0}
+    # Pi 미수신 -> No_Data(0): UI '라즈베리' 패널이 no data
+    assert n._build_system_resource()["Pi5_Status"] == 0
+    # Pi가 차선데이터 송신(lane_fusion /lane/center_deviation 수신) -> Online(1)
+    n._on_lane_dev(Float32(data=0.1))
+    assert n._build_system_resource()["Pi5_Status"] == 1
 
 
 def test_alive_counter_increments(node_and_rx):

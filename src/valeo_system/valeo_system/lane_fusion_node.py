@@ -56,6 +56,12 @@ class LaneFusionNode(Node):
         self._lock = threading.Lock()   # LaneFusion은 비재진입 -> update/estimate 직렬화
 
         self.pub = self.create_publisher(Float32, "/lane/center_deviation", 10)
+        # lane 각도(BEV 기울기 deg, 확장 14B 패킷) — yaw 보조용. 좌/우 신선분 평균 발행.
+        #   (구형 12B 패킷이면 angle=0으로 와서 사실상 발행 안 함에 가깝다.)
+        self.pub_angle = self.create_publisher(Float32, "/lane/center_angle", 10)
+        self._ang = {}  # camera_id -> (deg, rx_ms)
+        self._min_conf = int(self.get_parameter("min_conf").value)
+        self._stale_ms = float(self.get_parameter("stale_after_ms").value)
 
         self._socks = []
         for port in (port_l, port_r):
@@ -93,9 +99,17 @@ class LaneFusionNode(Node):
             with self._lock:
                 self._fusion.update(p["camera_id"], p["lane_x_mm"],
                                     p["confidence"], self._now_ms())
+                if p["confidence"] >= self._min_conf and p["camera_id"] in (0, 1):
+                    self._ang[p["camera_id"]] = (p["lane_angle_deg"], self._now_ms())
 
     def _tick(self):
         now_ms = self._now_ms()
+        # lane 각도(좌/우 신선 평균) — lateral 추정과 독립으로 발행
+        fresh = [d for _cam, (d, t) in self._ang.items() if now_ms - t <= self._stale_ms]
+        if fresh:
+            am = Float32()
+            am.data = float(sum(fresh) / len(fresh))
+            self.pub_angle.publish(am)
         with self._lock:
             est = self._fusion.estimate(now_ms)
         if est.delta_mm is None:

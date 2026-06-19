@@ -1,3 +1,6 @@
+# ⚠️ DEPRECATED — 권위 런치 아님. 정본은 valeo_system/launch/system.launch.py.
+# 제어 서브셋만 띄우는 부분 런치다. 전체 시스템 기동에는 쓰지 말 것
+# (정본과 동시 실행 시 노드 중복). CAN 브릿지 단독 검증 용도로만 사용.
 from launch import LaunchDescription
 from launch_ros.actions import Node
 from ament_index_python.packages import get_package_share_directory

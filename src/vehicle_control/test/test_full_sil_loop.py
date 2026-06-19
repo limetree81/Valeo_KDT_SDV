@@ -53,6 +53,11 @@ def ros_context():
         "full_sil_test", "--ros-args",
         "-p", "map_path:=%s" % MAP_PATH,
         "-p", "route_link_ids:=[%d]" % ROUTE_ID,
+        # ROUTE_ID 83485는 2018 a3_link(int id)다. hd_path는 기본적으로 중복 제거를 위해
+        # routable_layers(=2023 a2_link)만 로드하므로, 이 정적-int-id 픽스처가 그 링크를
+        # 찾도록 2018 레이어를 명시적으로 로드시킨다. (배포는 dynamic_routing+2023 a2_link라
+        # 무관 — 이 테스트는 루프+CAN 합성 검증용이고 정적 int-id는 2018 레이어를 가리킨다.)
+        "-p", "routable_layers:=[SEC01_2018_a3_link]",
         "-p", "map_offset_xy:=[%f,%f]" % (MAP_OFFSET[0], MAP_OFFSET[1]),
         "-p", "initial_pose_xy_yaw:=[0.0,0.0,%f]" % INIT_YAW,
     ])
@@ -98,6 +103,7 @@ def test_full_sil_loop_local_frame_and_can():
     ctl.cmd_pub.publish = lambda m: b.__setitem__("cmd", list(m.data))
     ctl.error_pub.publish = lambda m: b.__setitem__("perr", float(m.data))
     sim.ego_pub.publish = lambda m: b.__setitem__("ego", m)
+    sim.odom_pub.publish = lambda m: b.__setitem__("odom", m)   # encoder stand-in -> station DR
     sim.marker_pub.publish = lambda m: None
     sim.tf_broadcaster.sendTransform = lambda *a, **k: None
 
@@ -121,6 +127,8 @@ def test_full_sil_loop_local_frame_and_can():
             hd._on_ego(ego)
             ctl._on_ego(ego)
             up._on_ego_pose(ego)
+            if "odom" in b:
+                hd._on_wheel_odom(b["odom"])   # 엔코더 변위 -> 종방향 station DR 누적
             hd._tick()
             if "path" in b:
                 ctl._on_path(b["path"])
