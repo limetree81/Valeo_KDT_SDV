@@ -101,7 +101,7 @@ sil_vehicle_sim이 `/ego_pose`를 만들어 hd_path→pure_pursuit→sim 루프�
 ros2 launch valeo_system system.launch.py
 ```
 사전: CAN 인터페이스(`sudo ip link set can1 up type can bitrate 500000` — 모든 CAN은 단일 버스 can1), LiDAR/카메라/GPS
-연결, `~/maps/testarea_all_enu.json`. **실차 검증은 미수행** — 하드웨어에서 단계적으로 확인할 것.
+연결, `~/ros2_ws/maps/testarea_all_enu.json`. **실차 검증은 미수행** — 하드웨어에서 단계적으로 확인할 것.
 
 ## 7. 테스트
 

@@ -73,7 +73,7 @@ def test_duplicate_makes_projection_ambiguous_filter_resolves():
 
 def test_real_map_filter_drops_2018_duplicates():
     """실제 맵 스모크(파일 있으면): 전체 1108 -> 2023 a2_link 617, int(2018) id 전무."""
-    real = os.path.expanduser("~/maps/testarea_all_enu.json")
+    real = os.path.expanduser("~/ros2_ws/maps/testarea_all_enu.json")
     if not os.path.exists(real):
         return  # 파일 없으면 건너뜀(CI 등)
     full = load_hd_map(real)["centerlines"]

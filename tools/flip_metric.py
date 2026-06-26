@@ -22,7 +22,7 @@ from hd_planning.hd_map_io import load_hd_map
 from valeo_system.odom_to_ego_node import OdomToEgoNode
 
 BAG = sys.argv[1]
-MAP = os.path.expanduser("~/maps/testarea_all_enu.json")
+MAP = os.path.expanduser("~/ros2_ws/maps/testarea_all_enu.json")
 TOPO = os.path.expanduser("~/ros2_ws/maps/route_topology_2023.json")
 OFF = (-657.7544, -188.8528)
 MAX_DIST = 5.0      # 이보다 멀면 '차로 없음'(None)

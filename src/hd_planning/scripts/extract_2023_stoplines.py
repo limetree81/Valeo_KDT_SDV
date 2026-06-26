@@ -22,7 +22,7 @@ import sys
 
 import numpy as np
 
-MAP = os.path.expanduser("~/maps/testarea_all_enu.json")
+MAP = os.path.expanduser("~/ros2_ws/maps/testarea_all_enu.json")
 LINK_LAYER = "SEC01_2023_a2_link"
 MARK_LAYER = "SEC01_2023_b2_surfacelinemark"
 NEW_LAYER = "SEC01_2023_a2_stop"

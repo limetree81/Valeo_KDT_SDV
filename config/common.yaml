@@ -389,7 +389,7 @@ shared:
   #   navigation-pivot 결정규칙: "데모/AI 코어를 위협하면 한 단계 얕게".
   hd_map_enabled: true
   # [환경] HD 맵(ENU json) 경로.
-  map_path: ~/maps/testarea_all_enu.json
+  map_path: ~/ros2_ws/maps/testarea_all_enu.json
   # [결정고정] 데모 경로 = 차로 중심선 112525(단일 링크, 길이 219.5 m). 83485는 폐기.
   #   정본: docs/decisions/2026-06-10_datum-fixed.md §3.B.
   route_link_ids: []

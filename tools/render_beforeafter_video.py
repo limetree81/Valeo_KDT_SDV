@@ -26,7 +26,7 @@ BAG = sys.argv[1]
 SPEED = float(sys.argv[2]) if len(sys.argv) > 2 else 14.0
 OUT = sys.argv[3] if len(sys.argv) > 3 else (
     "/home/jet2/valeo_kpi_logs/replay_video/beforeafter_%s.mp4" % BAG.rstrip('/').split('_')[-1])
-MAP = os.path.expanduser("~/maps/testarea_all_enu.json")
+MAP = os.path.expanduser("~/ros2_ws/maps/testarea_all_enu.json")
 TOPO = os.path.expanduser("~/ros2_ws/maps/route_topology_2023.json")
 OFF = (-657.7544, -188.8528)
 FPS = 15

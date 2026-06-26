@@ -15,7 +15,7 @@ Local frame (keeps ego and 0x10D Ego_X/Y inside the DBC +-327 m range):
 
   Defaults below are the canonical demo route 112525 (len 219.5 m) in the fixed
   system-datum frame (docs/decisions/2026-06-10_datum-fixed.md), computed offline
-  from ~/maps/testarea_all_enu.json (chain_by_ids + resample). 정본은
+  from ~/ros2_ws/maps/testarea_all_enu.json (chain_by_ids + resample). 정본은
   ~/ros2_ws/config/common.yaml(route_link_ids/map_offset_xy/initial_pose_xy_yaw)
   — 동기 유지. Override for a different route -- do not hand-edit these to
   fabricated values.
@@ -109,7 +109,7 @@ def generate_launch_description():
     return LaunchDescription([
         DeclareLaunchArgument(
             "map_path",
-            default_value=os.path.expanduser("~/maps/testarea_all_enu.json")),
+            default_value=os.path.expanduser("~/ros2_ws/maps/testarea_all_enu.json")),
         DeclareLaunchArgument("route_link_ids", default_value="112525"),
         # = -(datum in HD/json ENU coords); the fixed system datum becomes the
         # local origin. Recompute offline if the datum changes.

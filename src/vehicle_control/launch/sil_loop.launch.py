@@ -6,7 +6,7 @@ plan+control chain runs over the real HD map entirely in software. The sim
 publishes /ego_pose, which closes the loop back into the planner and controller.
 
 Args (all overridable, e.g. `route_link_ids:=54874,84921`):
-  map_path          HD map json (default ~/maps/testarea_all_enu.json)
+  map_path          HD map json (default ~/ros2_ws/maps/testarea_all_enu.json)
   route_link_ids    csv of int centerline ids; empty -> hd_path fallback chaining
   initial_pose      "x,y,yaw" ENU metres for the sim start (near route start)
   goal              "x,y" ENU metres; published once on /goal_pose (optional when
@@ -100,7 +100,7 @@ def _setup(context, *args, **kwargs):
 def generate_launch_description():
     return LaunchDescription([
         DeclareLaunchArgument("map_path",
-                              default_value=os.path.expanduser("~/maps/testarea_all_enu.json")),
+                              default_value=os.path.expanduser("~/ros2_ws/maps/testarea_all_enu.json")),
         DeclareLaunchArgument("route_link_ids", default_value=""),
         DeclareLaunchArgument("initial_pose", default_value="0.0,0.0,0.0"),
         DeclareLaunchArgument("goal", default_value=""),

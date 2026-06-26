@@ -28,7 +28,7 @@ pose와 goal을 경로 폴리라인에 최근접 투영한 구간을 `nav_msgs/P
 
 | 이름 | 기본값 | 근거 |
 |------|--------|------|
-| `map_path` | `~/maps/testarea_all_enu.json` | 맵이 워크스페이스 밖(~/maps)이라 편의 기본값 |
+| `map_path` | `~/ros2_ws/maps/testarea_all_enu.json` | 워크스페이스 안의 맵 기본값 |
 | `map_offset_xy` | `[0.0, 0.0]` | 지도→pose 프레임 상수 오프셋(ENU m). datum 확정 시 `enu_origin_wgs84 − datum`을 ENU 미터로. 0이면 원점 공유 |
 | `route_link_ids` | `[]` | 정수 centerline id 순서 리스트. 비면 fallback 체이닝 |
 | `chain_gap_threshold` | `1.0` | fallback 끝점 근접 임계(m). docs 수치 없음 → 파라미터 |

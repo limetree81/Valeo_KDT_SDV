@@ -13,7 +13,7 @@ assert against the sim ground truth.
 Local frame: route = centerline id 83485 (~15.4 m). map_offset_xy is set to
 -(route start in HD coords) so the route begins at the local origin and the sim
 starts at ~(0,0); ego (and 0x10D Ego_X/Y) then stay well inside the DBC +-327 m
-range. The constants below are computed offline from ~/maps/testarea_all_enu.json
+range. The constants below are computed offline from ~/ros2_ws/maps/testarea_all_enu.json
 via path_geometry (chain_by_ids + resample) -- reproducible, not fabricated.
 
 This is a LOCALIZATION/loop composition check only (perfect kinematic sim).
@@ -36,7 +36,7 @@ ROUTE_ID = 83485
 MAP_OFFSET = [-1719.6452, -156.3222]   # = -(route start vertex, HD coords)
 INIT_YAW = 0.2111                      # rad (~12.1 deg), route start heading
 ROUTE_LEN_M = 15.385                   # chain_by_ids([83485]) + resample(0.2)
-MAP_PATH = os.path.expanduser("~/maps/testarea_all_enu.json")
+MAP_PATH = os.path.expanduser("~/ros2_ws/maps/testarea_all_enu.json")
 
 EGO_ID, ROUTE_ID_CAN, KPI_ID = 0x10D, 0x104, 0x102
 STEPS = 1500          # 30 s at the sim's 50 Hz -> traverses 15.4 m @0.833 m/s + stop

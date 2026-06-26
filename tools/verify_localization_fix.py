@@ -22,7 +22,7 @@ from std_msgs.msg import Float32
 from valeo_system.odom_to_ego_node import OdomToEgoNode
 
 BAG = sys.argv[1]
-MAP = os.path.expanduser(sys.argv[2] if len(sys.argv) > 2 else "~/maps/testarea_all_enu.json")
+MAP = os.path.expanduser(sys.argv[2] if len(sys.argv) > 2 else "~/ros2_ws/maps/testarea_all_enu.json")
 TOPO = os.path.expanduser(sys.argv[3] if len(sys.argv) > 3 else "~/ros2_ws/maps/route_topology_2023.json")
 MAP_OFFSET = [-657.7544, -188.8528]   # 배포 common.yaml map_offset_xy
 

@@ -25,8 +25,8 @@ from visualization_msgs.msg import Marker, MarkerArray
 from hd_planning import path_geometry as geom
 from hd_planning.hd_map_io import load_hd_map
 
-# Same default as hd_path_node: the HD file lives outside the workspace (~/maps).
-DEFAULT_MAP_PATH = os.path.expanduser("~/maps/testarea_all_enu.json")
+# Same default as hd_path_node: the HD file lives inside the workspace.
+DEFAULT_MAP_PATH = os.path.expanduser("~/ros2_ws/maps/testarea_all_enu.json")
 
 
 class HdMapVizNode(Node):

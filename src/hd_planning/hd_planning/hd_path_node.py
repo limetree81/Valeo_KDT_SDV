@@ -36,9 +36,8 @@ from hd_planning import route_graph as rg
 from hd_planning import turn_comparator as tc
 from hd_planning.hd_map_io import load_hd_map
 
-# Default HD map location. The file lives outside the workspace (~/maps), so this
-# is only a convenience default; set the `map_path` param to override.
-DEFAULT_MAP_PATH = os.path.expanduser("~/maps/testarea_all_enu.json")
+# Default HD map location inside the workspace; set the `map_path` param to override.
+DEFAULT_MAP_PATH = os.path.expanduser("~/ros2_ws/maps/testarea_all_enu.json")
 
 
 def yaw_to_quat_zw(yaw):
