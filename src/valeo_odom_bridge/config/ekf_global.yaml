@@ -1,6 +1,6 @@
 ekf_global_node:
   ros__parameters:
-    frequency: 30.0
+    frequency: 20.0    # [2026-06-21] 30→20: CPU 절감, 저속(0.83m/s)엔 충분
     sensor_timeout: 0.3
     two_d_mode: true
     publish_tf: true
@@ -70,4 +70,4 @@ ekf_global_node:
     #   ★ 프레임/부호 미검증: 실차에서 GPS course heading과 대조해 잠글 것.
     #   되돌리려면 imu1 제거 + imu0 yaw(인덱스5) true 복구(백업 .bak-...-compa
 
-    print_diagnostics: true
+    print_diagnostics: false   # [2026-06-21] CPU 절감

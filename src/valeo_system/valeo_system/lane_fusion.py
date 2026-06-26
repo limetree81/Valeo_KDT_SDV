@@ -53,8 +53,13 @@ class FusionResult:
 class LaneFusion:
     def __init__(self, centered_distance_mm=1190.0, min_conf=60,
                  stale_after_ms=120.0, hold_timeout_ms=300.0,
-                 max_lateral_speed_mmps=1500.0):
+                 max_lateral_speed_mmps=1500.0, single_side_max_dev_mm=600.0):
         self.centered = float(centered_distance_mm)
+        # 단측(left/right만) 편차 절대 클램프(mm). both는 (L-R)/2로 공통 바이어스가 상쇄돼
+        # 강건하지만, 단측은 |delta|=|line_dist-centered|라 검출선이 멀거나(곡선·차로폭변화·오검출)
+        # centered 보정이 한쪽과 안 맞으면 발산한다(bag171318: 78%가 단측, max 1.06m=1.3m급 쓰레기).
+        # 차로 반폭 넘는 단측값은 비현실(이미 선 넘음)이라 클램프. 0이면 비활성. both/hold엔 미적용.
+        self.single_side_max_dev_mm = float(single_side_max_dev_mm)
         self.min_conf = int(min_conf)
         self.stale_after_ms = float(stale_after_ms)
         self.hold_timeout_ms = float(hold_timeout_ms)
@@ -108,6 +113,17 @@ class LaneFusion:
                                     now_ms - self._held_t)
             return FusionResult(None, "none", False, None, None,
                                 0.0 if self._held_t is None else now_ms - self._held_t)
+
+        # 단측 발산 클램프(여기 도달 = source가 both/left/right로 확정, none은 위에서 return).
+        # both는 (L-R)/2로 공통성분 상쇄돼 강건하나 단측은 절대거리 기반이라 검출선이 멀거나
+        # 한쪽 centered 보정 불일치 시 차로 반폭을 넘는 쓰레기값(1m+)을 낸다 → 차로 반폭으로
+        # 클램프(이미 선 넘는 값은 비현실). both엔 미적용(강건).
+        if source in ("left", "right") and self.single_side_max_dev_mm > 0.0:
+            m = self.single_side_max_dev_mm
+            if delta > m:
+                delta = m
+            elif delta < -m:
+                delta = -m
 
         # slew-rate limit against one-frame glitches (off-distance yellow that the
         # per-frame gates let through). Only applies while the last estimate is

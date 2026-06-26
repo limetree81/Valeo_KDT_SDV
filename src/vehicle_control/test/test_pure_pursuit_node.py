@@ -220,6 +220,21 @@ def test_maneuver_starts_on_nudge_and_offsets_path(node):
     assert hold_y == pytest.approx(node.maneuver_nudge_offset_m, abs=1e-6)
 
 
+def test_maneuver_starts_from_latched_obstacle_when_corridor_clears(node):
+    """장애물이 좁은 회랑서 잠깐 빠져 obstacle_distance가 -1이 돼도, 최근 양수
+    거리 latch로 기동을 시작한다(짧게 깜빡이는 NUDGE에도 실행기 커밋)."""
+    from std_msgs.msg import Float32, String
+    _status_capture(node)
+    node._on_path(_straight_path())
+    node._on_ego(_ego(2.0, 0.0))
+    node._on_obstacle_distance(Float32(data=2.0))   # 양수 거리 수신 → latch
+    node._on_obstacle_distance(Float32(data=-1.0))  # 다음 프레임 회랑서 빠짐(-1)
+    node._on_behavior(String(data="NUDGE"))
+    node._tick()
+    assert node._mnv is not None                    # latch로 기동 시작
+    assert node._statuses[-1] == "PASS"
+
+
 def test_maneuver_completes_and_reverts(node):
     from std_msgs.msg import Float32, String
     _status_capture(node)
@@ -288,6 +303,45 @@ def test_moving_window_path_republish_is_deferred_during_maneuver(node):
     assert node._mnv is None
     assert node._pending_base_path is None
     assert node._base_path[0] == (1.0, 0.0)
+
+
+def _debug_capture(node):
+    node._debug = []
+    node.debug_pub.publish = lambda m: node._debug.append(
+        {kv.key: kv.value for kv in m.values})
+
+
+def test_maneuver_lookahead_floor_applies_with_path_ahead(node):
+    """기동 중 + 전방 잔여경로 충분 → Ld가 하한(maneuver_lookahead_min_m)으로 올라간다.
+    짧은 Ld의 측위잔차→과조향 증폭을 막는 수정(bag150935 -30° 포화)."""
+    from std_msgs.msg import Float32, String
+    _status_capture(node)
+    _debug_capture(node)
+    node._on_path(_straight_path())                 # 0..10 (긴 경로)
+    node._on_ego(_ego(2.0, 0.0))
+    node._on_obstacle_distance(Float32(data=2.0))
+    node._on_behavior(String(data="NUDGE"))
+    node._tick()
+    assert node._mnv is not None
+    # remaining = 10-2 = 8 >= 2.0+0.8 → 하한 적용
+    ld = float(node._debug[-1]["lookahead_m"])
+    assert ld >= node.maneuver_lookahead_min_m - 1e-6
+
+
+def test_maneuver_lookahead_floor_off_on_short_path(node):
+    """기동 중이라도 전방 잔여경로가 부족하면 하한 미적용(평상 Ld 유지). 짧은/소멸 경로서
+    긴 Ld가 타깃을 경로끝/뒤로 보내 후방가드 풀락(시작 우회전)을 거는 0624 롤백 회귀 방지."""
+    from std_msgs.msg import Float32, String
+    _status_capture(node)
+    _debug_capture(node)
+    node._on_path(_straight_path_from(0, end=4))     # 0..4 (짧은 경로)
+    node._on_ego(_ego(2.0, 0.0))                     # remaining = 2.0 < 2.0+0.8
+    node._on_obstacle_distance(Float32(data=2.0))
+    node._on_behavior(String(data="NUDGE"))
+    node._tick()
+    assert node._mnv is not None                     # 기동은 시작
+    ld = float(node._debug[-1]["lookahead_m"])
+    assert ld < node.maneuver_lookahead_min_m        # 하한으로 안 올라감(평상 Ld)
 
 
 # --- new lateral terms: sign locks (item 2 lane-follow, item 7 heading) -------

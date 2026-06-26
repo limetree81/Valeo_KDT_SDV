@@ -119,6 +119,42 @@ def test_behavior_nudge_full_cycle_with_executor_status():
     assert b.update(obstacle_present=False, maneuver_status="DONE") == "LANE_FOLLOW"
 
 
+def test_behavior_nudge_commits_when_executor_present_but_idle():
+    """실행기 살아있음(status IDLE)+장애물이 회랑서 잠깐 빠짐(present False)이어도
+    grace 동안 NUDGE 유지 → 실행기가 PASS로 진입하면 복귀까지 커밋. 좁은 회랑
+    장애물 깜빡임에 기동이 0.2초만에 깨지던 문제(0623 실측) 수정."""
+    b = BehaviorFSM(commit_grace_ticks=5)
+    b.update(obstacle_candidate=True, nudge_possible=True)           # OBSTACLE_STOP
+    assert b.update(obstacle_candidate=True, nudge_possible=True) == "NUDGE"
+    # 장애물이 회랑서 빠졌지만 실행기는 IDLE(아직 미시작) — grace 동안 유지(레거시처럼 즉시 RESUME 금지)
+    for _ in range(4):
+        assert b.update(obstacle_present=False, maneuver_status="IDLE") == "NUDGE"
+    # 실행기가 PASS로 진입 → 커밋 확정, 이후 장애물 없어도 RETURN/DONE까지 유지
+    assert b.update(obstacle_present=False, maneuver_status="PASS") == "NUDGE"
+    for _ in range(10):
+        assert b.update(obstacle_present=False, maneuver_status="PASS") == "NUDGE"
+    assert b.update(obstacle_present=False, maneuver_status="RETURN") == "RESUME"
+
+
+def test_behavior_nudge_idle_grace_timeout_breaks_deadlock():
+    """실행기가 IDLE에 머물러 끝내 PASS로 못 가고 장애물도 사라졌으면 grace 후 복귀
+    (교착 방지)."""
+    b = BehaviorFSM(commit_grace_ticks=3)
+    b.update(obstacle_candidate=True, nudge_possible=True)           # OBSTACLE_STOP
+    assert b.update(obstacle_candidate=True, nudge_possible=True) == "NUDGE"
+    assert b.update(obstacle_present=False, maneuver_status="IDLE") == "NUDGE"   # tick1
+    assert b.update(obstacle_present=False, maneuver_status="IDLE") == "NUDGE"   # tick2
+    assert b.update(obstacle_present=False, maneuver_status="IDLE") == "RESUME"  # tick3 >= grace
+
+
+def test_behavior_nudge_executor_absent_resumes_immediately():
+    """실행기 부재(status 미수신=None)면 레거시 미러 폴백 유지 — 장애물 사라지면 즉시 복귀."""
+    b = BehaviorFSM(commit_grace_ticks=5)
+    b.update(obstacle_candidate=True, nudge_possible=True)           # OBSTACLE_STOP
+    assert b.update(obstacle_candidate=True, nudge_possible=True) == "NUDGE"
+    assert b.update(obstacle_present=False) == "RESUME"             # status None → 즉시
+
+
 def test_behavior_bubble_abort_is_debounced():
     """PASS 중 버블 정지(미러 True)는 2회 연속이어야 기동 중단."""
     b = BehaviorFSM()
@@ -195,3 +231,30 @@ def test_disengagement_event_is_persisted(node):
     assert "Sensor_Fail" in text and "LiDAR_Fail" in text
     assert text.splitlines()[0].startswith("timestamp,")
     assert ",1" in text.splitlines()[1]  # disengaged flag
+
+
+def test_camera_fail_debounce_smooths_transient_gaps(node):
+    """[2026-06-19] camera_ok 실패측 디바운스: 짧은 프레임 두절(<fail_hold)은 LIDAR_ONLY로
+    안 떨군다(CPU 포화로 /image_raw가 경계에서 깜빡일 때의 모드 플래핑 방지)."""
+    n, _ = node
+    n.sensor_recover_hold_s = 0.5
+    fh = 0.5
+    assert n._debounce_recover("cam", True, 0.0, fail_hold_s=fh) is True
+    # 짧은 두절: fail_hold 미만 -> ok 유지(플래핑 안 함)
+    assert n._debounce_recover("cam", False, 0.1, fail_hold_s=fh) is True
+    assert n._debounce_recover("cam", False, 0.3, fail_hold_s=fh) is True
+    # 두절 중 프레임 도착 -> 실패 타이머 리셋
+    assert n._debounce_recover("cam", True, 0.4, fail_hold_s=fh) is True
+    # 새 두절이 fail_hold 이상 '연속' -> 그때서야 실패(LIDAR_ONLY)
+    assert n._debounce_recover("cam", False, 0.5, fail_hold_s=fh) is True
+    assert n._debounce_recover("cam", False, 1.05, fail_hold_s=fh) is False
+    # 복귀는 recover_hold 안정 요구
+    assert n._debounce_recover("cam", True, 1.1, fail_hold_s=fh) is False
+    assert n._debounce_recover("cam", True, 1.7, fail_hold_s=fh) is True
+
+
+def test_scan_fail_is_immediate(node):
+    """scan→STOP은 안전상 즉시(fail_hold 기본 0). 카메라와 달리 디바운스하지 않는다."""
+    n, _ = node
+    assert n._debounce_recover("scan", True, 0.0) is True
+    assert n._debounce_recover("scan", False, 0.01) is False

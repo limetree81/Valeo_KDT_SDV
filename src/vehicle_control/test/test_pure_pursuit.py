@@ -198,3 +198,44 @@ def test_offset_path_right_side_negative():
     out = pp.offset_path(base, f)
     assert min(p[1] for p in out) == pytest.approx(-0.6)
     assert max(p[1] for p in out) == pytest.approx(0.0)
+
+
+# --- robust obstacle distance (ground-speck rejection for maneuver span) ---
+
+def test_robust_obstacle_distance_rejects_single_tick_ground_speck():
+    # 실제 차 ~3m로 안정 수신 중 한 틱만 바닥 반사로 0.5m로 튐 → 중앙값은 3m 유지.
+    samples = [(0.0, 3.0), (0.05, 3.0), (0.10, 0.5), (0.15, 3.0), (0.20, 3.0)]
+    d = pp.robust_obstacle_distance(samples, now_s=0.20, latch_s=1.0)
+    assert d == pytest.approx(3.0)
+
+
+def test_robust_obstacle_distance_rejects_far_outlier_too():
+    # 위쪽 헛점(8m)도 거부 → 과대 hold 방지.
+    samples = [(0.0, 3.0), (0.05, 3.0), (0.10, 8.0), (0.15, 3.0), (0.20, 3.0)]
+    assert pp.robust_obstacle_distance(samples, 0.20, 1.0) == pytest.approx(3.0)
+
+
+def test_robust_obstacle_distance_window_prunes_old():
+    # latch 창 밖(오래된) 표본은 무시; 빈 창이면 None.
+    samples = [(0.0, 3.0), (0.05, 3.0)]
+    assert pp.robust_obstacle_distance(samples, now_s=2.0, latch_s=1.0) is None
+
+
+def test_robust_obstacle_distance_tracks_sustained_close():
+    # 지속되는 실제 근거리(다수 표본)는 그대로 반영(필터가 진짜를 안 죽임).
+    samples = [(0.0, 1.6), (0.05, 1.5), (0.10, 1.5), (0.15, 1.4)]
+    assert pp.robust_obstacle_distance(samples, 0.15, 1.0) == pytest.approx(1.5, abs=0.05)
+
+
+def test_speck_distance_collapses_span_but_median_preserves_it():
+    # 회귀 재현: obstacle_dist=0.5면 span이 붕괴(hold창 0, 실제 3m 전 복귀)하지만
+    # 중앙값(3m)이면 hold가 차 너머까지 유지된다.
+    s0 = 0.0
+    args = dict(kind="NUDGE", nudge_off=0.8, overtake_off=1.2, straddle_off=0.9,
+                straddle_clear=0.5, ramp_m=2.0, clear_after=0.5, side_sign=1.0)
+    _, ramp_speck, hold_speck = pp.maneuver_span(s0, None, 0.5, **args)
+    _, _, hold_real = pp.maneuver_span(s0, None, 3.0, **args)
+    # 바닥값: hold_end가 ramp_out 꼭대기로 clamp되어 hold 구간이 사라짐(degenerate).
+    assert hold_speck <= s0 + ramp_speck + 1e-9
+    # 중앙값(3m): hold_end가 실제 차(3m) 너머로 유지.
+    assert hold_real >= s0 + 3.0

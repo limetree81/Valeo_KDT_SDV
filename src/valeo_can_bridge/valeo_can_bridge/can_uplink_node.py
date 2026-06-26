@@ -18,7 +18,7 @@ from rclpy.node import Node
 from nav_msgs.msg import Odometry
 from geometry_msgs.msg import PoseStamped
 from sensor_msgs.msg import PointCloud2
-from std_msgs.msg import Float32, Float32MultiArray, String
+from std_msgs.msg import Float32, Float32MultiArray, Int32, String
 from diagnostic_msgs.msg import DiagnosticStatus
 
 from valeo_can_bridge.can_codec import CanCodec
@@ -97,6 +97,8 @@ class CanUplinkNode(Node):
         # Cached latest inputs (None / empty = no data received yet).
         self._vehicle_speed_mps = None
         self._steering_cmd_deg = None       # /path_tracker/cmd data[1] (deg, -=left)
+        self._driving_state = None          # /path_tracker/cmd data[2] (DBC Driving_State enum)
+        self._control_enable = None         # /path_tracker/cmd data[3] (control_flag → Enable)
         self._infer_latency_ms = None
         self._last_class_id = None
         self._detection_distance_m = None   # float, meters
@@ -115,6 +117,8 @@ class CanUplinkNode(Node):
         self._lane_dev_m = None     # /lane/center_deviation (m, signed; +우드리프트) -> 0x10A Loc_Lane_Dev(mm)
         self._lane_last_seen = None  # /lane 마지막 수신 시각(신선도; stale이면 0x10A 미송신=UI no data)
         self._lane_fresh_timeout_s = 0.5  # lane 20Hz·fusion hold 0.3s보다 여유
+        self._cams_online = None       # /lane/cameras_online (신선 전방 카메라 수 0..2)
+        self._cams_last_seen = None    # 그 토픽 마지막 수신 시각(신선도 게이팅용)
         self._behavior_state = None  # /behavior_state name (behavior_fsm_node)
         # DBC VAL_ Behavior_Mode: name -> code (never hand-copied).
         self._behavior_code = {}
@@ -164,6 +168,7 @@ class CanUplinkNode(Node):
         self.create_subscription(Float32, "/path_error", self._on_path_error, 10)
         # 라즈베리(Pi5) 차선편차: lane_fusion_node가 Pi UDP를 받아 발행 -> 0x10A로 UI 중계.
         self.create_subscription(Float32, "/lane/center_deviation", self._on_lane_dev, 10)
+        self.create_subscription(Int32, "/lane/cameras_online", self._on_cams_online, 10)
         self.create_subscription(String, "/behavior_state", self._on_behavior_state, 10)
         self.create_subscription(DiagnosticStatus, "/fail_safe_event",
                                  self._on_fail_safe_event, 10)
@@ -251,6 +256,15 @@ class CanUplinkNode(Node):
         # steering_deg는 차량/CAN 규약(음수=좌, 양수=우). 0x101 Steering_Angle로 중계.
         if len(msg.data) >= 2:
             self._steering_cmd_deg = float(msg.data[1])
+        # data[2] Driving_State: pure_pursuit가 DBC 열거형 그대로 발행
+        # (2=Autonomous, 4=Stop …) → 0x101 Driving_State로 중계. UI의 런/경로계획
+        # 지표는 이 AUTO 전이를 봐야 채워지므로, 0 placeholder 대신 실값을 넘긴다.
+        if len(msg.data) >= 3:
+            self._driving_state = int(msg.data[2])
+        # data[3] control_flag: NORMAL(0)=정상 제어중 → Control_Enable=Enable(1),
+        # 그 외(고장/E-stop)=Disable(0). 값을 지어내지 않고 플래그를 그대로 해석.
+        if len(msg.data) >= 4:
+            self._control_enable = 1 if int(msg.data[3]) == 0 else 0
 
     def _on_route_progress(self, msg: Float32):
         self._route_progress_m = msg.data
@@ -261,6 +275,11 @@ class CanUplinkNode(Node):
     def _on_lane_dev(self, msg: Float32):
         self._lane_dev_m = msg.data
         self._lane_last_seen = self.get_clock().now()
+
+    def _on_cams_online(self, msg: Int32):
+        # lane_fusion이 센 신선 전방 카메라 수(0..2). 값 자체가 신선도이므로 수신 시각만 기록.
+        self._cams_online = int(msg.data)
+        self._cams_last_seen = self.get_clock().now()
 
     def _on_behavior_state(self, msg: String):
         self._behavior_state = msg.data
@@ -294,8 +313,14 @@ class CanUplinkNode(Node):
 
     # --- frame builders (return None when no live data) --------------------
 
-    # DBC Yolo_Mode: 0=Off, 3=YOLO26s_INT8(heavy), 4=YOLO26n_INT8(light), 5=LiDAR_Only
-    _YOLO_MODE_MAP = {"heavy": 3, "light": 4, "lidar_only": 5}
+    # DBC Yolo_Mode: 0=Off, 1=YOLO26s_FP32, 2=YOLO26s_FP16, 3=YOLO26s_INT8,
+    #   4=YOLO26n_INT8, 5=LiDAR_Only
+    # [2026-06-22] 실차 엔진을 FP16으로 전환(heavy=sFP16, light=nFP16). detector의
+    #   /yolo_mode 문자열엔 정밀도가 없어 여기서 코드를 고정한다. heavy→2(FP16).
+    #   light(YOLO26n FP16)는 DBC에 대응 enum이 없어 heavy와 같은 2로 보낸다
+    #   → 정밀도는 FP16으로 정확히 표시되나 모니터 모델명은 light에서도 YOLO26s로 뜸(허용).
+    #   INT8 되돌리기: {"heavy": 3, "light": 4}.
+    _YOLO_MODE_MAP = {"heavy": 2, "light": 2, "lidar_only": 5}
 
     def _build_vehicle_status(self):
         if self._vehicle_speed_mps is None:
@@ -306,7 +331,12 @@ class CanUplinkNode(Node):
         if self._steering_cmd_deg is not None:
             # DBC Steering_Angle 스케일 0.1° — codec이 인코딩하므로 deg 원값을 넣는다.
             sig["Steering_Angle"] = self._steering_cmd_deg
-        return sig  # Driving_State/Control_Enable: no data (0)
+        if self._driving_state is not None:
+            sig["Driving_State"] = self._driving_state
+        if self._control_enable is not None:
+            sig["Control_Enable"] = self._control_enable
+        # cmd 미수신 시 Driving_State/Control_Enable은 codec 기본 0(Idle/Disable) 유지.
+        return sig
 
     def _build_realtime_kpi(self):
         sysd = self._jetson_system
@@ -389,7 +419,14 @@ class CanUplinkNode(Node):
         else:
             lane_age = (now - self._lane_last_seen).nanoseconds * 1e-9
             sig["Pi5_Status"] = 1 if lane_age <= self._lane_fresh_timeout_s else 2  # Online/Timeout
-        return sig  # Session_Rate/Camera_Status: no data (0)
+        # Camera_Status (DBC bitflag, UI는 set-bit 수 = 온라인 카메라 대수). lane_fusion이
+        #   per-camera UDP 신선도로 센 수(0..2)를 비트로: n대 → 하위 n비트(1대 0b1, 2대 0b11).
+        #   토픽이 stale/미수신이면 0(no data) — 값 지어내지 않음.
+        if (self._cams_online is not None and self._cams_last_seen is not None
+                and (now - self._cams_last_seen).nanoseconds * 1e-9 <= self._lane_fresh_timeout_s):
+            n = max(0, min(8, self._cams_online))
+            sig["Camera_Status"] = (1 << n) - 1
+        return sig  # Session_Rate: no data (0)
 
     def _build_hardware_info(self):
         hw = self._jetson_hardware

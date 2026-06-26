@@ -22,6 +22,14 @@ shared:
   # [환경] 전방 카메라 장치 번호 (camera_node는 현재 하드코딩이라 참고용)
   camera_device: 0
 
+  # --- 제어 데모 오버레이 ---
+  # [2026-06-24] heading 정렬항 실차 테스트 상향. common baseline 0.3(보수적 시작) → 0.5.
+  #   근거: common.yaml pp_heading_gain 주석 "실차 rosbag 확인 후 0.5~0.6 상향 검토" + SIL
+  #   (test_heading_term_sil) 0.5 안정·횡이탈 단조감소·회전 CTE 무손상. 부호상 회전에서
+  #   path_tangent−eyaw>0 → 좌보정이라 조기 우회전(코너컷)을 억제하는 방향.
+  #   ★실차 미검증 테스트값. 회전 악화/직선 진동 시 이 줄 삭제 → 즉시 common 0.3 복귀.
+  pp_heading_gain: 0.5
+
   # --- 실차 프레임 정합(datum) ---
   # [확인필요] 실 EKF map 프레임과 HD 맵 로컬 오프셋 정합. sim과 다르면 여기서 덮어쓴다.
   #   datum_lat: 35.xxxxxx

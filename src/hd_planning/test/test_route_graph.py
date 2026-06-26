@@ -150,3 +150,45 @@ def test_high_penalty_stays_in_lane():
         LINKS_PEN, (1.0, 0.0), (35.0, 0.0),
         topology=TOPO_PEN, lane_adjacency=LANE_PEN, lane_penalty=20.0,
     ) == ["A", "B", "G"]
+
+
+# --- multi-candidate start (skip dead-end stub) --------------------------------
+# STUB is geometrically nearest to ego but a directed dead-end (its tonode is
+# nobody's fromnode), so Dijkstra from it reaches nothing — exactly the field bug
+# (start 'A223CE004650' reach=1, goal unreachable). THRU sits 0.3 m away and
+# continues to the goal. Mirrors hd_path_node's route_start_candidates fix.
+LINKS_STUB = {
+    "STUB": [(0.0, 0.0), (10.0, 0.0)],
+    "THRU": [(0.0, 0.3), (10.0, 0.3)],
+    "NEXT": [(10.0, 0.3), (20.0, 0.3)],
+}
+TOPO_STUB = {
+    "STUB": ("n0", "n_dead"),   # n_dead is nobody's fromnode -> dead end
+    "THRU": ("m0", "m1"),
+    "NEXT": ("m1", "m2"),
+}
+
+
+def test_single_candidate_snaps_to_deadend_and_fails():
+    with pytest.raises(ValueError):
+        rg.route_link_ids(
+            LINKS_STUB, (1.0, 0.0), (19.0, 0.3),
+            topology=TOPO_STUB, start_candidates=1,
+        )
+
+
+def test_multi_candidate_skips_deadend_stub():
+    assert rg.route_link_ids(
+        LINKS_STUB, (1.0, 0.0), (19.0, 0.3),
+        topology=TOPO_STUB, start_candidates=5,
+    ) == ["THRU", "NEXT"]
+
+
+def test_candidate_distance_cap_keeps_nearest_only():
+    # tight cap excludes THRU (0.3 m) only if cap < 0.3; with cap below that the
+    # nearest (STUB) is still kept as the lone fallback and routing fails again.
+    with pytest.raises(ValueError):
+        rg.route_link_ids(
+            LINKS_STUB, (1.0, 0.0), (19.0, 0.3),
+            topology=TOPO_STUB, start_candidates=5, start_candidate_max_m=0.1,
+        )

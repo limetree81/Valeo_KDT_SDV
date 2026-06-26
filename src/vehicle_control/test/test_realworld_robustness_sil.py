@@ -58,11 +58,12 @@ def _line(y, n=61, step=1.0):
 
 
 def _run(centerlines, path_y, true_lane_y, gps_bias_fn, lane_dev_fn,
-         steps=1200, start_y=0.0, lane_dev_sign=1.0):
+         steps=1200, start_y=0.0, lane_dev_sign=1.0, route_constrain=True):
     """폐루프 실행. lane_dev_fn(i, true_y, true_lane_y)=카메라 측정값. true_y 이력 반환."""
     path_pts = [(x * 0.2, path_y) for x in range(int(60.0 / 0.2) + 1)]
     o2e = OdomToEgoNode()
     o2e._centerlines = centerlines
+    o2e.route_constrain_enable = route_constrain  # sticky 후보 제약 on/off
     o2e.lane_correct_enable = True
     o2e.lane_dev_sign = lane_dev_sign
     o2e.lane_heading_max_error_rad = math.pi / 2.0
@@ -149,18 +150,21 @@ def test_M_adjacent_same_direction_lane_wrong_snap_under_gps_drift():
     # GPS가 0->2.6m로 램프(인접 B쪽으로). 반차로폭 1.5m를 넘으면 최근접이 B로 뒤집힘.
     gps = lambda i: min(2.6, 2.6 * i / 800.0)
 
-    both = _run({"A": A, "B": B}, path_y=0.0, true_lane_y=0.0,
-                gps_bias_fn=gps, lane_dev_fn=ld)
-    only = _run({"A": A}, path_y=0.0, true_lane_y=0.0,
-                gps_bias_fn=gps, lane_dev_fn=ld)   # route 차선으로 후보 제한(가정한 수정)
-    dev_both = max(abs(v) for v in both)
-    dev_only = max(abs(v) for v in only)
-    print("\n[M 다차선] 인접차선 후보 포함=최대이탈 %.3f m | route차선만=최대이탈 %.3f m"
-          % (dev_both, dev_only))
-    # 약점 노출: 인접차선이 후보에 있으면 GPS 드리프트로 차로 이탈(>0.6m)
-    assert dev_both > 0.6, "다차선 오선택이 재현 안 됨(기대=이탈): %.3f" % dev_both
-    # 후보를 route 차선으로 제한하면 견고(이탈 작음) -> 수정 방향 제시
-    assert dev_only < 0.3, "route차선 제한해도 이탈: %.3f" % dev_only
+    # [2026-06-20] 수정 적용: route_constrain(sticky 후보 제약)으로 fix on/off 비교.
+    #   OFF: 인접차선이 매 틱 후보 -> GPS 드리프트로 옆차로 오선택(버그 재현, 이탈>0.6m).
+    #   ON : 직전 링크로 후보 잠금 -> 인접차선 있어도 차로 유지(이탈 작음).
+    bug = _run({"A": A, "B": B}, path_y=0.0, true_lane_y=0.0,
+               gps_bias_fn=gps, lane_dev_fn=ld, route_constrain=False)
+    fixed = _run({"A": A, "B": B}, path_y=0.0, true_lane_y=0.0,
+                 gps_bias_fn=gps, lane_dev_fn=ld, route_constrain=True)
+    dev_bug = max(abs(v) for v in bug)
+    dev_fixed = max(abs(v) for v in fixed)
+    print("\n[M 다차선] route_constrain OFF=최대이탈 %.3f m | ON=최대이탈 %.3f m"
+          % (dev_bug, dev_fixed))
+    # 약점 노출: 수정 OFF면 인접차선 오선택으로 차로 이탈(>0.6m) 재현
+    assert dev_bug > 0.6, "다차선 오선택이 재현 안 됨(기대=이탈): %.3f" % dev_bug
+    # 수정 ON: sticky 후보 제약으로 견고(이탈 작음)
+    assert dev_fixed < 0.3, "route_constrain ON인데도 이탈: %.3f" % dev_fixed
 
 
 # ---------------------------------------------------------------------------

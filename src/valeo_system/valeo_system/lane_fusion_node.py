@@ -22,7 +22,7 @@ import time
 
 import rclpy
 from rclpy.node import Node
-from std_msgs.msg import Float32
+from std_msgs.msg import Float32, Int32
 
 from valeo_system import packet
 from valeo_system.lane_fusion import LaneFusion
@@ -39,6 +39,7 @@ class LaneFusionNode(Node):
         self.declare_parameter("stale_after_ms", 120.0)
         self.declare_parameter("hold_timeout_ms", 300.0)
         self.declare_parameter("max_lateral_speed_mmps", 1500.0)
+        self.declare_parameter("single_side_max_dev_mm", 600.0)  # 단측 발산 클램프(차로 반폭)
         self.declare_parameter("center_offset_m", 0.0)   # 중앙선 우측 오프셋
         self.declare_parameter("publish_rate_hz", 20.0)  # docs: Pi5 20Hz
 
@@ -52,6 +53,7 @@ class LaneFusionNode(Node):
             stale_after_ms=float(self.get_parameter("stale_after_ms").value),
             hold_timeout_ms=float(self.get_parameter("hold_timeout_ms").value),
             max_lateral_speed_mmps=float(self.get_parameter("max_lateral_speed_mmps").value),
+            single_side_max_dev_mm=float(self.get_parameter("single_side_max_dev_mm").value),
         )
         self._lock = threading.Lock()   # LaneFusion은 비재진입 -> update/estimate 직렬화
 
@@ -59,6 +61,8 @@ class LaneFusionNode(Node):
         # lane 각도(BEV 기울기 deg, 확장 14B 패킷) — yaw 보조용. 좌/우 신선분 평균 발행.
         #   (구형 12B 패킷이면 angle=0으로 와서 사실상 발행 안 함에 가깝다.)
         self.pub_angle = self.create_publisher(Float32, "/lane/center_angle", 10)
+        # 현재 신선한 전방 차선 카메라 수(0..2) — can_uplink가 0x103 Camera_Status로 중계.
+        self.pub_cams = self.create_publisher(Int32, "/lane/cameras_online", 10)
         self._ang = {}  # camera_id -> (deg, rx_ms)
         self._min_conf = int(self.get_parameter("min_conf").value)
         self._stale_ms = float(self.get_parameter("stale_after_ms").value)
@@ -112,6 +116,11 @@ class LaneFusionNode(Node):
             self.pub_angle.publish(am)
         with self._lock:
             est = self._fusion.estimate(now_ms)
+        # 카메라 생존 수: 이번 추정에 실제로 쓰인 신선 측정 기준(both=2, left/right=1,
+        # hold/none=0). delta_mm 조기 반환 전에 매 틱 발행해 둘 다 끊기면 0도 나간다.
+        cams = Int32()
+        cams.data = {"both": 2, "left": 1, "right": 1}.get(est.source, 0)
+        self.pub_cams.publish(cams)
         if est.delta_mm is None:
             return  # 신선/홀드 모두 없음 -> 발행 안 함(제어는 타임아웃 후 자체 유지)
 

@@ -65,8 +65,13 @@ def _ego_msg(x, y, yaw):
     return ps
 
 
-def _run_gap(lane_gap_hold_s, steps=1000):
-    """직선 차로중심 y=0. GAP_START부터 차선 끊김. true_y 이력 반환."""
+def _run_gap(lane_gap_hold_s, steps=1000, map_match=True, guard=3.5, bias=BIAS):
+    """직선 차로중심 y=0. GAP_START부터 차선 끊김. true_y 이력 반환.
+
+    map_match: hold 초과(stale) 시 HD 중심선 map-matching으로 횡 유지(True) vs EKF 복귀(False).
+    guard:     map-match 거리 가드(m). bias가 이보다 크면 매칭 거절 -> EKF 복귀.
+    bias:      지속 GPS 횡편향(m).
+    """
     centerline = [(i * 1.0, 0.0) for i in range(31)]
     path_pts = [(x * 0.2, 0.0) for x in range(int(30.0 / 0.2) + 1)]
 
@@ -80,6 +85,8 @@ def _run_gap(lane_gap_hold_s, steps=1000):
     o2e.lever_left = 0.0
     o2e.lane_dev_timeout_s = 0.5
     o2e.lane_gap_hold_s = float(lane_gap_hold_s)
+    o2e.lane_gap_map_match_enable = bool(map_match)
+    o2e.lane_gap_map_match_max_m = float(guard)
 
     ctl = PurePursuitNode()
     ctl.lane_follow_enable = False
@@ -108,7 +115,7 @@ def _run_gap(lane_gap_hold_s, steps=1000):
                 # 차선 끊김: 새 lane 미수신, 마지막 lane_dev 유지. age를 결정적으로 키운다.
                 age = (i - GAP_START) * SIM_DT
                 o2e._lane_dev_stamp = o2e.get_clock().now() - Duration(seconds=age)
-            o2e._on_odom(_odom(sim.x, sim.y + BIAS, sim.theta))  # GPS 횡편향 주입
+            o2e._on_odom(_odom(sim.x, sim.y + bias, sim.theta))  # GPS 횡편향 주입
             ctl._on_ego(bus["ego"])
             ctl._tick()
             if bus["cmd"] is not None:
@@ -125,27 +132,51 @@ def _max_abs(seq, lo, hi):
     return max(abs(v) for v in seq[lo:hi])
 
 
-def test_gap_hold_keeps_ego_on_lane_then_reverts():
-    on = _run_gap(2.0)    # 2s 횡 DR 유지
-    off = _run_gap(0.0)   # 유지 없음(끊기면 즉시 EKF 복귀)
+def test_gap_hold_window_keeps_ego_on_lane():
+    """hold 윈도우(age 0.5~2.0s) 동안 ego가 차로에 머문다(끊기자마자 복귀하는 baseline 대비)."""
+    on = _run_gap(2.0)                       # 2s 횡 DR 유지
+    off = _run_gap(0.0, map_match=False)     # 유지 없음 + map-match OFF -> 끊기면 즉시 EKF 복귀
 
-    # 신선 구간 막판: 둘 다 차로중심(편향 제거)
     pre_on = _max_abs(on, GAP_START - 50, GAP_START)
-    # hold 구간(age 0.5~2.0s -> 스텝 ~425~500): 유지 ON이면 차로에 머문다
     HOLD_LO, HOLD_HI = GAP_START + 30, GAP_START + 95   # age ~0.6~1.9s
     hold_on = _max_abs(on, HOLD_LO, HOLD_HI)
     hold_off = _max_abs(off, HOLD_LO, HOLD_HI)
-    # hold 초과(age>2.0s -> 스텝>500) 후반: 유지 ON도 EKF로 복귀해 편향만큼 드리프트
-    late_on = abs(on[-1])
 
-    print("\n[gap-hold] 신선막판 |y|=%.3f | hold창 ON=%.3f OFF=%.3f | hold초과후 ON 종료|y|=%.3f"
-          % (pre_on, hold_on, hold_off, late_on))
+    print("\n[gap-hold] 신선막판 |y|=%.3f | hold창 ON=%.3f OFF=%.3f" % (pre_on, hold_on, hold_off))
 
     assert pre_on < 0.05, "끊김 전 차로중심 유지 실패: %.3f" % pre_on
-    # 1) hold 동안 ego가 차로에 머문다(편향 무시)
     assert hold_on < 0.10, "hold 중 차로 이탈: %.3f" % hold_on
-    # 2) 유지 없으면 같은 구간에서 이미 드리프트(끊기자마자 GPS 복귀)
     assert hold_off > hold_on + 0.10, \
         "유지 ON이 OFF보다 횡오차를 못 줄임: ON=%.3f OFF=%.3f" % (hold_on, hold_off)
-    # 3) hold 초과 후엔 ON도 EKF 복귀(영원히 붙들지 않음 — 안전)
-    assert late_on > 0.30, "hold 초과 후에도 복귀 안 함(무한 유지 위험): %.3f" % late_on
+
+
+def test_mapmatch_keeps_ego_on_lane_past_hold():
+    """[2026-06-19 신규] hold 초과(stale) 후에도 HD 중심선 map-matching으로 ego가 차로에 머문다.
+    map-match OFF(기존 동작)는 같은 구간에서 GPS로 복귀해 편향만큼 드리프트한다."""
+    on = _run_gap(2.0, map_match=True)       # stale -> map-matching 유지
+    off = _run_gap(2.0, map_match=False)      # stale -> EKF 복귀(기존)
+
+    late_on = abs(on[-1])     # age ~10s, hold 한참 초과
+    late_off = abs(off[-1])
+    print("\n[map-match] hold초과 후반 종료|y| ON=%.3f OFF=%.3f (GPS편향=%.2f)"
+          % (late_on, late_off, BIAS))
+
+    # 1) map-match ON: hold 초과해도 차로에 머문다(GPS 드리프트 흡수)
+    assert late_on < 0.10, "map-match인데 차로 이탈: %.3f" % late_on
+    # 2) map-match OFF(기존): 같은 구간에서 GPS 편향만큼 드리프트
+    assert late_off > 0.30, "기존 동작 baseline이 드리프트 안 함(테스트 무효): %.3f" % late_off
+
+
+def test_mapmatch_guard_reverts_when_offlane():
+    """거리 가드: GPS 편향이 가드(3.5m)보다 크면(=차로 이탈/개활지) map-matching을 적용하지 않고
+    EKF로 복귀한다 — 엉뚱한 먼 차로에 흡착하지 않게 하는 안전장치."""
+    near = _run_gap(2.0, map_match=True, guard=3.5, bias=0.5)   # 편향 0.5 < 가드 -> 유지
+    far = _run_gap(2.0, map_match=True, guard=3.5, bias=4.0)    # 편향 4.0 > 가드 -> 복귀
+
+    late_near = abs(near[-1])
+    late_far = abs(far[-1])
+    print("\n[guard] hold초과 후반 종료|y| 가드내(0.5m)=%.3f 가드초과(4.0m)=%.3f"
+          % (late_near, late_far))
+
+    assert late_near < 0.10, "가드 내인데 유지 실패: %.3f" % late_near
+    assert late_far > 0.30, "가드 초과인데 복귀 안 함(먼 차로 흡착 위험): %.3f" % late_far

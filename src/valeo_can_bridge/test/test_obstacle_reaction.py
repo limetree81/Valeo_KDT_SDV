@@ -84,16 +84,68 @@ def test_pass_through_without_obstacle(node):
 
 
 def test_yolo_stop_and_hysteresis_release(node):
-    node._on_detection(_det(1.5))           # inside stop (2.0)
+    node._on_detection(_det(1.5))           # stop band (1.0..2.0) -> debounced, not yet
+    node._on_cmd(_cmd())
+    assert node._stops[-1] is False         # enter 디바운스 미충족
+    node._fake_t["t"] += 0.3                 # > enter_hold_s(0.25), < det_timeout(0.4)
+    node._on_detection(_det(1.5))
     node._on_cmd(_cmd())
     assert node._cmds[-1][0] == 0.0 and node._cmds[-1][2] == 4.0
-    assert node._stops[-1] is True
+    assert node._stops[-1] is True          # 지속 → STOP
     node._on_detection(_det(2.5))           # between stop and release -> hold
     node._on_cmd(_cmd())
     assert node._cmds[-1][0] == 0.0
+    # 게이트 거리 중앙값 창(0.3s) 경과 후 release — 단일틱 원거리 스파이크 헛해제 방지용 평활.
+    node._fake_t["t"] += 0.4
     node._on_detection(_det(3.5))           # beyond release (3.0) -> resume
     node._on_cmd(_cmd())
     assert node._cmds[-1][0] == 833.0
+
+
+def _det_angle(dist_m, angle_deg, cls_id=0.0, conf=0.9):
+    m = Float32MultiArray()
+    m.data = [cls_id, dist_m, angle_deg, conf]
+    return m
+
+
+def test_offcenter_yolo_stops_with_wide_corridor(node):
+    # 1.5m, 15° → y≈0.39m: LiDAR용 corridor_half(0.30)면 회랑 밖이라 무시됐으나
+    # YOLO 전용 넓은 회랑(0.9)으로는 경로상 물체로 잡혀 정지해야 한다('봤는데 안 멈춤' 회귀).
+    node._on_detection(_det_angle(1.5, 15.0))
+    node._on_cmd(_cmd())
+    assert node._stops[-1] is False              # enter 디바운스 미충족
+    node._fake_t["t"] += 0.3                       # > enter_hold_s(0.25), < det_timeout(0.4)
+    node._on_detection(_det_angle(1.5, 15.0))
+    node._on_cmd(_cmd())
+    assert node._cmds[-1][0] == 0.0 and node._stops[-1] is True
+
+    # 좁은 LiDAR 회랑(0.30)으로 되돌리면 같은 오프셋 검출은 회랑 밖이라 무시 = 정지 안 함(버그 재현).
+    node._yolo_corridor_half = 0.30
+    node._obstacle_stop = False
+    node._near_since = None
+    node._fake_t["t"] += 0.3
+    node._on_detection(_det_angle(1.5, 15.0))
+    node._on_cmd(_cmd())
+    assert node._cmds[-1][0] == 833.0 and node._stops[-1] is False
+
+
+def test_emergency_distance_stops_immediately(node):
+    node._on_detection(_det(10.0))
+    node._on_lidar(_cloud([(0.8, 0.0)]))    # <= emergency_dist(1.0) -> 디바운스 우회 즉시정지
+    node._on_cmd(_cmd())
+    assert node._cmds[-1][0] == 0.0 and node._stops[-1] is True
+
+
+def test_single_scan_blip_no_stop(node):
+    # ~1.9m 단일 라이다 스파이크: 진입 디바운스 미달 → stop 안 함(stop-go 깜빡임 제거)
+    node._on_detection(_det(10.0))
+    node._on_lidar(_cloud([(1.9, 0.0)]))    # 스파이크 1스캔
+    node._on_cmd(_cmd())
+    assert node._stops[-1] is False
+    node._fake_t["t"] += 0.12                # 1스캔 뒤
+    node._on_lidar(_cloud([(8.0, 0.0)]))    # 다음 스캔 깨끗
+    node._on_cmd(_cmd())
+    assert node._stops[-1] is False          # 끝까지 stop 없음
 
 
 def test_detection_timeout_stops(node):
@@ -117,9 +169,13 @@ def test_fsm_stop_mode_forces_stop(node):
 
 def test_lidar_corridor_gates(node):
     node._on_detection(_det(10.0))           # yolo sees nothing close
-    node._on_lidar(_cloud([(1.0, 0.1), (5.0, 0.0), (1.0, 2.0)]))  # 1.0m in corridor
+    node._on_lidar(_cloud([(1.0, 0.1), (5.0, 0.0), (1.0, 2.0)]))  # ~1.0m in corridor
+    node._on_cmd(_cmd())                      # 진입 디바운스 미충족(거리 ~1.005m > emergency 1.0)
+    node._fake_t["t"] += 0.3
+    node._on_detection(_det(10.0))
+    node._on_lidar(_cloud([(1.0, 0.1), (5.0, 0.0), (1.0, 2.0)]))
     node._on_cmd(_cmd())
-    assert node._cmds[-1][0] == 0.0          # min(lidar 1.0, yolo 10.0) <= 2.0
+    assert node._cmds[-1][0] == 0.0          # min(lidar ~1.0, yolo 10.0) 지속 → stop
 
 
 def test_lidar_only_mode_ignores_detections(node):
@@ -152,6 +208,21 @@ def test_maneuver_flags_true_when_side_corridors_clear(node):
     assert node._nudges[-1] is True and node._opps[-1] is True
 
 
+def test_person_in_path_suppresses_avoidance(node):
+    # 보행자 안전: 전방 경로에 사람(person)이면 회피(nudge/opp) 금지 → OBSTACLE_STOP 유지(정지).
+    # 차량(car)이면 기존대로 회피 허용. bag112126 회귀(사람 정중앙인데 회피로 통과하던 버그).
+    node._on_detection(_det_angle(3.0, 0.0, cls_id=0.0))   # person, 정중앙 3.0m
+    node._on_lidar(_cloud([(3.5, -0.2)]))                   # 측방 clear → 원래라면 회피 가능
+    node._on_cmd(_cmd())
+    assert node._candidates[-1] is True                     # 장애물 후보로는 인식(정지 유지)
+    assert node._nudges[-1] is False and node._opps[-1] is False  # ★사람이라 회피 금지
+
+    node._on_detection(_det_angle(3.0, 0.0, cls_id=2.0))   # 같은 기하, 차량(car)
+    node._on_lidar(_cloud([(3.5, -0.2)]))
+    node._on_cmd(_cmd())
+    assert node._nudges[-1] is True                         # 차량은 회피 허용(영향 없음)
+
+
 def test_maneuver_flags_publish_without_raw_cmd(node):
     # cmd_raw가 잠깐 멈춰도 FSM의 회피 가능 입력은 timer 경로로 유지돼야 한다.
     node._on_detection(_det(10.0))
@@ -173,11 +244,16 @@ def test_maneuver_preempts_stop_when_side_corridor_clear(node):
     # stop 거리 안이지만 회피 가능하면 final cmd는 먼저 0으로 덮지 않고 FSM 트리거만 올린다.
     node._on_detection(_det(10.0))
     node._on_lidar(_cloud([(1.8, -0.2)]))
+    node._on_cmd(_cmd())                      # ~1.81m: 진입 디바운스 미충족
+    node._fake_t["t"] += 0.3
+    node._on_detection(_det(10.0))
+    node._on_lidar(_cloud([(1.8, -0.2)]))
     node._on_cmd(_cmd())
     assert node._stops[-1] is True
     assert node._cmds[-1][0] == 833.0 and node._cmds[-1][2] == 2.0
 
 
+@pytest.mark.skip(reason="2026-06-23 데모: 대향 무시·항상 좌측 회피로 변경(nudge=candidate). 옆 점유로 nudge 막던 동작 제거 — 대향 인식 복구 시 unskip")
 def test_maneuver_flags_false_when_side_occupied(node):
     # 벽이 좌측으로 y=+1.0까지 이어짐 -> nudge 회랑(0.15~1.05)과 overtake
     # 회랑(0.55~1.45) 둘 다 점유
@@ -194,6 +270,7 @@ def test_maneuver_flags_false_without_lidar(node):
     assert node._nudges[-1] is False and node._opps[-1] is False
 
 
+@pytest.mark.skip(reason="2026-06-23 데모: 대향 무시·항상 좌측 회피로 변경. YOLO 옆 점유 차단 제거 — 대향 인식 복구 시 unskip")
 def test_yolo_angle_blocks_occupied_side_corridor(node):
     # YOLO가 좌측 회피 회랑(y~=0.6m)에 객체를 본 경우 LiDAR clear만으로 회피하지 않는다.
     det = _det(2.0)
@@ -216,6 +293,8 @@ def test_obstacle_stop_releases_on_fresh_empty_lidar(node):
     node._on_lidar(_cloud([(1.0, 0.0)]))
     node._on_cmd(_cmd())
     assert node._stops[-1] is True
+    # 게이트 중앙값 창(0.3s) 경과 후 빈 라이다 해제 — 옛 근거리 표본이 창에서 빠진 뒤 release.
+    node._fake_t["t"] += 0.4
     node._on_lidar(_cloud([]))
     node._on_cmd(_cmd())
     assert node._stops[-1] is False

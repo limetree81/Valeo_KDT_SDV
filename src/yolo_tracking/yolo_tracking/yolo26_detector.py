@@ -44,9 +44,14 @@ class Yolo26FinalDetectorNode(Node):
         self.FP16_MS, self.FP16_FPS = 18.50, 54.0      
 
         # 🛠️ 실차 주행 엔진 경로 맵핑
+        # [2026-06-22] INT8 인식품질 부족 → FP16@640 전환(sFP16/nFP16, make_engine.py half=True 빌드,
+        #   imgsz=640 일치). 정확도↑. ★주의: FP16은 INT8보다 GPU 무거움(FP16 18.5ms/54FPS 벤치) →
+        #   GPU 압박 시 light(nFP16)·LIDAR_ONLY 전환·모드 플래핑 위험↑(INT8 택했던 이유). 모드 플래핑
+        #   재발 시 INT8로 되돌리거나 light만 INT8 혼용 검토. INT8 경로(되돌리기용):
+        #   heavy=sINT8_640.engine, light=nINT8_640.engine.
         self.model_paths = {
-            "heavy": "/home/jet2/Desktop/project/sINT8.engine",
-            "light": "/home/jet2/Desktop/project/nINT8.engine",
+            "heavy": "/home/jet2/Desktop/project/sFP16.engine",
+            "light": "/home/jet2/Desktop/project/nFP16.engine",
             "lidar_only": None
         }
 
@@ -128,7 +133,7 @@ class Yolo26FinalDetectorNode(Node):
             try:
                 self.total_inference_count += 1
                 start_time = time.time()
-                results = self.current_model(frame, conf=0.15, imgsz=416, verbose=False)
+                results = self.current_model(frame, conf=0.15, imgsz=640, verbose=False)
                 inference_latency_ms = (time.time() - start_time) * 1000
 
                 raw_fps = 1000 / inference_latency_ms if inference_latency_ms > 0 else 0

@@ -10,7 +10,7 @@ Usage:
 
 Optional:
     python3 tools/monitor_pure_pursuit_decisions.py --period 0.5
-    python3 tools/monitor_pure_pursuit_decisions.py --corridor-half-width 0.45
+    python3 tools/monitor_pure_pursuit_decisions.py --corridor-half-width 0.30
 """
 
 import argparse
@@ -20,6 +20,9 @@ from dataclasses import dataclass
 
 import rclpy
 from diagnostic_msgs.msg import DiagnosticStatus
+from rcl_interfaces.msg import ParameterType
+from rcl_interfaces.srv import GetParameters
+from rclpy.executors import ExternalShutdownException
 from rclpy.node import Node
 from sensor_msgs.msg import PointCloud2
 from sensor_msgs_py import point_cloud2
@@ -73,6 +76,7 @@ class PurePursuitDecisionMonitor(Node):
     def __init__(self, args):
         super().__init__("pure_pursuit_decision_monitor")
         self.args = args
+        self._resolve_runtime_params()
         self.start = self.now_sec()
 
         self.cmd_raw = Timed()
@@ -120,6 +124,37 @@ class PurePursuitDecisionMonitor(Node):
             PointCloud2, "/lidar_obstacles", self.on_lidar_obstacles, 10)
 
         self.create_timer(args.period, self.print_snapshot)
+
+    def _resolve_runtime_params(self):
+        if self.args.corridor_half_width is not None:
+            self.args.corridor_source = "cli"
+            return
+
+        self.args.corridor_half_width = 0.30
+        self.args.corridor_source = "fallback"
+        client = self.create_client(
+            GetParameters, "/obstacle_reaction_node/get_parameters")
+        if not client.wait_for_service(timeout_sec=0.2):
+            return
+
+        req = GetParameters.Request()
+        req.names = ["corridor_half_width_m"]
+        future = client.call_async(req)
+        rclpy.spin_until_future_complete(self, future, timeout_sec=0.5)
+        if not future.done() or future.result() is None:
+            return
+        values = future.result().values
+        if not values:
+            return
+        value = values[0]
+        if value.type in (ParameterType.PARAMETER_DOUBLE,
+                          ParameterType.PARAMETER_INTEGER):
+            self.args.corridor_half_width = (
+                float(value.double_value)
+                if value.type == ParameterType.PARAMETER_DOUBLE
+                else float(value.integer_value)
+            )
+            self.args.corridor_source = "obstacle_reaction_node"
 
     def now_sec(self):
         return self.get_clock().now().nanoseconds * 1e-9
@@ -264,7 +299,9 @@ class PurePursuitDecisionMonitor(Node):
 
         print("Pure Pursuit Decision Monitor")
         print(f"elapsed={self.now_sec() - self.start:.1f}s  "
-              f"period={self.args.period:.2f}s")
+              f"period={self.args.period:.2f}s  "
+              f"corridor_half_width={self.args.corridor_half_width:.2f}m "
+              f"({self.args.corridor_source})")
         print("=" * 78)
 
         print("[1] State / Freshness")
@@ -367,8 +404,9 @@ def parse_args():
         description="Monitor pure pursuit, lane trim, obstacle sources, and final commands.")
     parser.add_argument("--period", type=float, default=0.5,
                         help="Screen refresh period in seconds. Default: 0.5")
-    parser.add_argument("--corridor-half-width", type=float, default=0.45,
-                        help="Front corridor half width for LiDAR/YOLO source classification.")
+    parser.add_argument("--corridor-half-width", type=float, default=None,
+                        help=("Front corridor half width for LiDAR/YOLO source classification. "
+                              "Default: read obstacle_reaction_node once, fallback 0.30"))
     parser.add_argument("--yolo-confidence", type=float, default=0.4,
                         help="Minimum YOLO confidence treated as valid. Default: 0.4")
     parser.add_argument("--yolo-timeout", type=float, default=0.5,
@@ -388,11 +426,12 @@ def main():
     node = PurePursuitDecisionMonitor(args)
     try:
         rclpy.spin(node)
-    except KeyboardInterrupt:
+    except (KeyboardInterrupt, ExternalShutdownException):
         pass
     finally:
         node.destroy_node()
-        rclpy.shutdown()
+        if rclpy.ok():
+            rclpy.shutdown()
 
 
 if __name__ == "__main__":

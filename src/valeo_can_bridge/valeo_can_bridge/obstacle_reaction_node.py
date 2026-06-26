@@ -44,6 +44,8 @@ from std_msgs.msg import Float32MultiArray, Float32, Bool, String
 from sensor_msgs.msg import PointCloud2
 from sensor_msgs_py import point_cloud2
 
+from valeo_can_bridge import wall_detect
+
 DRIVING_STATE_AUTONOMOUS = 2
 DRIVING_STATE_STOP = 4
 CONTROL_FLAG_NORMAL = 0
@@ -56,6 +58,11 @@ class ObstacleReactionNode(Node):
         self.declare_parameter('stop_distance_m', 2.0)
         # 해제 거리(히스테리시스): stop_distance_m 보다 커야 경계에서 정지/주행이 떨리지 않는다.
         self.declare_parameter('release_distance_m', 3.0)
+        # 진입 디바운스(2026-06-21): ~1.9m 부근 순간 라이다 점 1개에 stop이 0.2s 깜빡이던 stop-go
+        # 저크 제거(bag: 정상주행 91회 발동 중 96%가 <1s). d<=stop_distance가 이 시간 지속해야 정지.
+        # 단 emergency_dist 이내(임박)는 즉시 정지(디바운스 우회, 안전). 0이면 즉시(기존 동작).
+        self.declare_parameter('obstacle_stop_enter_hold_s', 0.25)
+        self.declare_parameter('obstacle_emergency_dist_m', 1.0)
         self.declare_parameter('confidence_threshold', 0.4)
         # 탐지 두절 fail-safe: yolo26_detector는 10Hz 하트비트(물체 없어도 cls=-1 발행).
         # 마지막 /detections 수신 후 이 시간을 넘기면 cmd_raw를 무시하고 정지.
@@ -63,6 +70,11 @@ class ObstacleReactionNode(Node):
         self.declare_parameter('detection_timeout_s', 0.4)
         # LiDAR 전방 회랑 반폭(m). 후륜 윤거 0.50m 기준 차폭 절반 + 여유. [확인필요] 실차 튜닝.
         self.declare_parameter('corridor_half_width_m', 0.45)
+        # YOLO 정지 게이트 전용 회랑 반폭(m). 단안 각도(박스중심 픽셀→atan)가 거칠어 LiDAR용
+        # corridor_half(정밀)를 그대로 쓰면 정중앙이 아닌 전방 보행자/차량이 회랑 밖으로 빠져
+        # '봤는데 안 멈춤'이 난다. YOLO 게이트만 차로폭 수준으로 넓혀 경로상 물체를 잡는다.
+        # LiDAR 회랑·회피 판정엔 영향 없음(거기는 corridor_half 유지). [확인필요] 실차 튜닝.
+        self.declare_parameter('yolo_corridor_half_width_m', 0.9)
         # LIDAR_ONLY 모드에서 /lidar_obstacles 두절 정지 시간. 클러스터러는 /scan마다
         # (장애물 없어도 빈 점군) 발행하므로 하트비트로 쓸 수 있다.
         self.declare_parameter('lidar_timeout_s', 1.0)
@@ -83,18 +95,47 @@ class ObstacleReactionNode(Node):
         self.declare_parameter('maneuver_bubble_half_m', 0.30)
         # 장애물이 이보다 가까우면 기동 불가 판정(조향한계상 비킬 거리 부족).
         self.declare_parameter('maneuver_min_trigger_dist_m', 1.5)
+        # 보행자 안전: 전방 경로(YOLO 회랑)에 사람(person)이 이 거리 안에 잡히면 회피(NUDGE/
+        #   OVERTAKE)를 금지하고 OBSTACLE_STOP을 유지한다 — 차는 사람을 비켜가지 않고 멈춘다.
+        #   차량(car)은 영향 없음(주차차 회피 유지). bag 검증(112136): 사람이 정중앙 0.5~2.0m인데
+        #   회피기동으로 통과하던 프레임 205개 → 정지로 교정. 0이면 비활성(클래스 무관 기존 동작).
+        self.declare_parameter('person_no_avoid_range_m', 5.0)
         # 회피 가능 시 stop 명령으로 먼저 덮지 않고 FSM이 NUDGE/OVERTAKE로 전이할 수
         # 있게 한다. /obstacle_stop_active는 트리거로 계속 True를 발행한다.
         self.declare_parameter('maneuver_preempt_stop', True)
         # 회피 가능 판정은 cmd_raw 유무와 독립적으로 유지한다. 경로/제어가 잠시 멈춰도
         # FSM 입력이 timeout으로 사라지지 않게 cmd 주기와 같은 20Hz 기본값을 둔다.
         self.declare_parameter('maneuver_flag_period_s', 0.05)
+        # --- 연속 주차차 '벽' 검출 (관측 단계 — /maneuver/wall_span 발행만, 기동 미연동) ---
+        # 전방 우측 밴드의 점을 종방향 갭<gap_merge로 병합해 3~4대를 한 벽 span으로 본다.
+        # 좌표=base_link(x전방,y좌+). 주차차는 우측이라 y<0쪽. eng-note 2026-06-22_wall-detect.
+        self.declare_parameter('wall_x_max_m', 12.0)        # 전방 탐색 한계
+        self.declare_parameter('wall_y_lo_m', -1.5)         # 밴드 우측 끝
+        self.declare_parameter('wall_y_hi_m', 0.3)          # 밴드 좌측 끝(차로 약간 안쪽까지)
+        self.declare_parameter('wall_gap_merge_m', 3.0)     # 차 사이 갭 이하면 한 벽으로 병합
+        self.declare_parameter('wall_min_points', 4)        # 벽 최소 점수(노이즈 배제)
+        # 바닥/넓은면 반사 거부: 전방 최근접점의 같은거리(±tol)대에 y가 이 폭 이상 퍼지면 바닥/벽
+        # 으로 보고 장애물에서 제외(실물체는 횡으로 국소). bag142126: 중앙 헛멈춤 214/214가 바닥.
+        self.declare_parameter('ground_y_span_m', 2.0)
+        self.declare_parameter('ground_range_tol_m', 0.25)
+        self.declare_parameter('ground_reject_x_max_m', 4.0)  # 전방 거리 탐색 한계
+        # 벽 straddle 클리어런스(corridor-overlap 버그 수정): 벽이 길이>=wall_min_len이면 회피
+        # 가능 판정을 per-scan 측면회랑이 아니라 **straddle 목표경로**(중앙선~대향) 회랑이 벽
+        # 구간에서 빈지로 한다. straddle_off/clear는 pure_pursuit와 동기(같은 오프셋).
+        self.declare_parameter('maneuver_straddle_offset_m', 0.9)
+        self.declare_parameter('maneuver_straddle_clear_m', 0.5)
+        self.declare_parameter('wall_straddle_half_m', 0.45)   # straddle 경로 회랑 반폭
+        self.declare_parameter('wall_min_len_m', 1.0)          # 이 길이↑ 벽만 straddle(단일박스 제외)
+        self.declare_parameter('wall_straddle_margin_m', 1.0)  # d_last 너머 추가 검사 x
 
         self._stop_dist = self.get_parameter('stop_distance_m').value
         self._release_dist = self.get_parameter('release_distance_m').value
+        self._enter_hold_s = float(self.get_parameter('obstacle_stop_enter_hold_s').value)
+        self._emergency_dist = float(self.get_parameter('obstacle_emergency_dist_m').value)
         self._conf_thresh = self.get_parameter('confidence_threshold').value
         self._det_timeout = self.get_parameter('detection_timeout_s').value
         self._corridor_half = self.get_parameter('corridor_half_width_m').value
+        self._yolo_corridor_half = self.get_parameter('yolo_corridor_half_width_m').value
         self._lidar_timeout = self.get_parameter('lidar_timeout_s').value
         self._mnv_side = 1.0 if self.get_parameter('maneuver_side').value != 'right' else -1.0
         self._mnv_nudge_off = self.get_parameter('maneuver_nudge_offset_m').value
@@ -105,8 +146,22 @@ class ObstacleReactionNode(Node):
         self._mnv_bubble_long = self.get_parameter('maneuver_bubble_long_m').value
         self._mnv_bubble_half = self.get_parameter('maneuver_bubble_half_m').value
         self._mnv_min_trigger = self.get_parameter('maneuver_min_trigger_dist_m').value
+        self._person_no_avoid_range = float(self.get_parameter('person_no_avoid_range_m').value)
         self._mnv_preempt_stop = bool(self.get_parameter('maneuver_preempt_stop').value)
         self._mnv_flag_period = float(self.get_parameter('maneuver_flag_period_s').value)
+        self._wall_x_max = float(self.get_parameter('wall_x_max_m').value)
+        self._wall_y_lo = float(self.get_parameter('wall_y_lo_m').value)
+        self._wall_y_hi = float(self.get_parameter('wall_y_hi_m').value)
+        self._wall_gap_merge = float(self.get_parameter('wall_gap_merge_m').value)
+        self._wall_min_points = int(self.get_parameter('wall_min_points').value)
+        self._ground_y_span = float(self.get_parameter('ground_y_span_m').value)
+        self._ground_range_tol = float(self.get_parameter('ground_range_tol_m').value)
+        self._ground_reject_x_max = float(self.get_parameter('ground_reject_x_max_m').value)
+        self._straddle_off = float(self.get_parameter('maneuver_straddle_offset_m').value)
+        self._straddle_extra = float(self.get_parameter('maneuver_straddle_clear_m').value)
+        self._straddle_half = float(self.get_parameter('wall_straddle_half_m').value)
+        self._wall_min_len = float(self.get_parameter('wall_min_len_m').value)
+        self._straddle_margin = float(self.get_parameter('wall_straddle_margin_m').value)
         # 급정거 완화: 정지 시 감속 기울기 제한(m/s²). 0=비활성(즉시 정지).
         #   E-stop/비상버블은 예외(즉시). [확인필요] 실차 정지 품질 보고 튜닝.
         self.declare_parameter('decel_limit_mps2', 1.0)
@@ -115,6 +170,15 @@ class ObstacleReactionNode(Node):
         #   저속에서 모터가 잉잉대며 찔끔거리는(데드밴드) 크롤 방지. 고속 감속은 부드럽게.
         self.declare_parameter('stop_snap_speed_mmps', 150.0)
         self._stop_snap = float(self.get_parameter('stop_snap_speed_mmps').value)
+        # [2026-06-24] 게이트 거리 중앙값 필터 창(s): candidate/near/release 게이트가 쓰는 거리를
+        #   이 창의 중앙값으로 안정화한다. 06-23 바닥거부 롤백 후 _lidar_dist가 회랑 내 생 최근접점
+        #   이라 단일틱 바닥반사(0.x m)·순간 두절(-1)·원거리 헛점(>release) 스파이크가 섞여,
+        #   OBSTACLE cleared↔임박 STOP이 0.1s마다 뒤집히며 NUDGE↔STOP↔RESUME 플래핑(bag152555
+        #   t60~66)이 났다. 중앙값이 단일틱 outlier를 흡수해 게이트를 안정화. 비상(임박) 정지만은
+        #   raw 순간거리를 그대로 써 지연 없이 즉시 정지(안전). 0이면 비활성(생거리 그대로).
+        self.declare_parameter('obstacle_gate_median_win_s', 0.3)
+        self._gate_med_win = float(self.get_parameter('obstacle_gate_median_win_s').value)
+        self._eff_dist_win = []   # (t, effective_distance) 게이트 중앙값용 최근 양수 표본
         if self._release_dist < self._stop_dist:
             self.get_logger().warn(
                 f'release_distance_m({self._release_dist}) < stop_distance_m({self._stop_dist}) '
@@ -122,6 +186,7 @@ class ObstacleReactionNode(Node):
             self._release_dist = self._stop_dist
 
         self._obstacle_stop = False
+        self._near_since = None       # d<=stop_dist 진입 디바운스 시작시각(monotonic)
         self._last_out_speed = 0.0   # 마지막 송출 속도(감속 기울기 제한 추적용)
         self._last_out_time = None
         # 탐지 두절 상태. _last_det_time은 첫 /detections 수신 후부터 기록 —
@@ -130,6 +195,7 @@ class ObstacleReactionNode(Node):
         self._timeout_stop = False
         self._yolo_dist = None      # 유효 탐지 거리(m), 없으면 None
         self._yolo_angle_deg = 0.0  # YOLO 수평각(deg), 중앙=0, 좌/우 부호는 detector 기준
+        self._yolo_is_person = False  # 마지막 유효 검출이 사람인가(보행자 회피금지 가드용)
         # LiDAR 회랑 거리도 동일 원칙: 첫 수신 전에는 두절 정지를 걸지 않는다.
         self._last_lidar_time = None
         self._lidar_dist = None     # 회랑 내 최근접(m), 회랑이 비면 None
@@ -138,7 +204,14 @@ class ObstacleReactionNode(Node):
         self._nudge_clear = False   # 회피측 nudge 회랑이 빈 상태 (lidar 기준)
         self._opp_clear = False     # 회피측 overtake(반대차로) 회랑이 빈 상태
         self._bubble_hit = False    # 전방 비상 버블에 점 존재
+        self._wall = None           # (d_first,d_last,y_max,n) 연속 주차차 벽 또는 None
+        self._straddle_clear = True  # straddle 목표경로 회랑이 대향장애물로부터 빔(벽 회피용)
         self._maneuver_candidate = False
+        # 회전 중에는 회피 기동을 금지한다(/route/turn_active=True). 우회전 등에서 경로가
+        # 의도적으로 꺾이는 동안 측방 점유를 회피 후보로 오판해 기동을 시작하면 회전과 충돌
+        # 한다. 회전이 끝나면(False) 다시 평상 회피 판정으로 복귀. 비상 버블 정지는 별도 경로
+        # (NUDGE/OVERTAKE 중 _on_cmd)라 영향 없음. 미수신이면 False(회전 아님)로 본다.
+        self._turn_active = False
 
         self.create_subscription(
             Float32MultiArray, '/path_tracker/cmd_raw', self._on_cmd, 10)
@@ -148,6 +221,7 @@ class ObstacleReactionNode(Node):
             PointCloud2, '/lidar_obstacles', self._on_lidar, 10)
         self.create_subscription(String, '/current_mode', self._on_mode, 10)
         self.create_subscription(String, '/behavior_state', self._on_behavior, 10)
+        self.create_subscription(Bool, '/route/turn_active', self._on_turn_active, 10)
 
         self._cmd_pub = self.create_publisher(
             Float32MultiArray, '/path_tracker/cmd', 10)
@@ -161,6 +235,9 @@ class ObstacleReactionNode(Node):
             Bool, '/maneuver/opposite_clear', 10)
         self._candidate_pub = self.create_publisher(
             Bool, '/maneuver/candidate_active', 10)
+        # (벽 검출, 관측) [valid, d_first, d_last, y_max, n] — 다음 단계 straddle 기동이 소비.
+        self._wall_pub = self.create_publisher(
+            Float32MultiArray, '/maneuver/wall_span', 10)
         if self._mnv_flag_period > 0.0:
             self.create_timer(self._mnv_flag_period, self._tick_maneuver_flags)
 
@@ -177,34 +254,57 @@ class ObstacleReactionNode(Node):
         detected = cls_id >= 0 and 0.0 < dist_m and conf >= self._conf_thresh
         self._yolo_dist = float(dist_m) if detected else None
         self._yolo_angle_deg = float(angle_deg) if detected else 0.0
+        # 보행자 안전 가드용 클래스(detector 규약: 0=person, 2=car).
+        self._yolo_is_person = bool(detected and round(cls_id) == 0)
 
     def _on_lidar(self, msg: PointCloud2):
         """단일 패스: 중앙 회랑 최근접 + 회피측 회랑(점유 여부) + 비상 버블."""
         self._last_lidar_time = time.monotonic()
-        best = None
         nudge_clear = True
         opp_clear = True
         bubble_hit = False
         nudge_c = self._mnv_side * self._mnv_nudge_off
         ot_c = self._mnv_side * self._mnv_ot_off
+        fwd_pts = []   # 벽 검출 + 전방 거리(바닥거부) 공용 전방 점 누적
         for p in point_cloud2.read_points(msg, field_names=('x', 'y'), skip_nans=True):
             x, y = float(p[0]), float(p[1])
             if x <= 0.0:
                 continue
-            if abs(y) <= self._corridor_half:
-                d = math.hypot(x, y)
-                if best is None or d < best:
-                    best = d
+            fwd_pts.append((x, y))
             if x <= self._mnv_nudge_range and abs(y - nudge_c) <= self._corridor_half:
                 nudge_clear = False
             if x <= self._mnv_ot_range and abs(y - ot_c) <= self._corridor_half:
                 opp_clear = False
             if x <= self._mnv_bubble_long and abs(y) <= self._mnv_bubble_half:
                 bubble_hit = True
-        self._lidar_dist = best
+        # [2026-06-23 롤백] 06-22 바닥거부(forward_obstacle_dist)가 진짜 차(폭~1.8m)를 ground_y_span
+        # 2.0m로 오거부해 첫·둘째 차를 못 멈춤("그 전보다 못피해") → 수정 전 로직(회랑 내 최근접점)
+        # 으로 복귀. 바닥 헛멈춤(bag142126)은 재발 가능 — 별도 y퍼짐 필터로 재설계 예정.
+        self._lidar_dist = min(
+            (math.hypot(x, y) for x, y in fwd_pts if abs(y) <= self._corridor_half),
+            default=None)
         self._nudge_clear = nudge_clear
         self._opp_clear = opp_clear
         self._bubble_hit = bubble_hit
+        # 연속 주차차 벽 검출(관측 단계) + 발행. 기동엔 아직 미연동.
+        self._wall = wall_detect.detect_right_wall(
+            fwd_pts, self._wall_x_max, self._wall_y_lo, self._wall_y_hi,
+            self._wall_gap_merge, self._wall_min_points)
+        # 벽이 차 길이 이상이면 straddle 목표경로 회랑(중앙선~대향)이 벽 구간에서 빈지 판정.
+        # 벽(우측, y<straddle 회랑)은 회랑 밖이라 제외 → corridor-overlap 버그를 끊는다.
+        self._straddle_clear = True
+        if self._wall is not None and (self._wall[1] - self._wall[0]) >= self._wall_min_len:
+            d_first, d_last, y_max, _n = self._wall
+            straddle_y = self._mnv_side * max(self._straddle_off, y_max + self._straddle_extra)
+            self._straddle_clear = wall_detect.corridor_clear(
+                fwd_pts, d_last + self._straddle_margin,
+                straddle_y - self._straddle_half, straddle_y + self._straddle_half)
+        if self._wall is None:
+            self._wall_pub.publish(Float32MultiArray(data=[0.0, 0.0, 0.0, 0.0, 0.0]))
+        else:
+            d_first, d_last, y_max, n = self._wall
+            self._wall_pub.publish(Float32MultiArray(
+                data=[1.0, float(d_first), float(d_last), float(y_max), float(n)]))
 
     def _on_mode(self, msg: String):
         if msg.data == 'STOP' and self._mode != 'STOP':
@@ -213,6 +313,9 @@ class ObstacleReactionNode(Node):
 
     def _on_behavior(self, msg: String):
         self._behavior = msg.data
+
+    def _on_turn_active(self, msg: Bool):
+        self._turn_active = bool(msg.data)
 
     # --- 게이트 -------------------------------------------------------------
 
@@ -227,9 +330,27 @@ class ObstacleReactionNode(Node):
             yolo_fresh = (self._last_det_time is not None
                           and now - self._last_det_time <= self._det_timeout)
             if (yolo_fresh and self._yolo_dist is not None
-                    and self._yolo_in_corridor(self._corridor_half)):
+                    and self._yolo_in_corridor(self._yolo_corridor_half)):
                 dists.append(self._yolo_dist)
         return min(dists) if dists else None
+
+    def _gate_distance(self, now):
+        """게이트(candidate/near/release)용 안정화 거리 = 창 내 effective_distance 양수 표본의
+        중앙값. 매 호출 시 현재 effective_distance를 창에 넣고 창을 갱신한다. 단일틱 바닥반사
+        (0.x m)·순간 두절(-1, 미적재)·원거리 헛점 스파이크를 흡수해 게이트 플래핑을 막는다.
+        win=0이면 비활성으로 생 순간거리를 그대로 반환한다. 비상(임박) 정지는 호출부에서 raw."""
+        d = self._effective_distance(now)
+        if self._gate_med_win <= 0.0:
+            return d
+        if d is not None:
+            self._eff_dist_win.append((now, d))
+        self._eff_dist_win = [(t, v) for (t, v) in self._eff_dist_win
+                              if now - t <= self._gate_med_win]
+        vals = sorted(v for _, v in self._eff_dist_win)
+        if not vals:
+            return None
+        n = len(vals)
+        return vals[n // 2] if n % 2 else 0.5 * (vals[n // 2 - 1] + vals[n // 2])
 
     def _yolo_xy(self):
         if self._yolo_dist is None:
@@ -304,7 +425,7 @@ class ObstacleReactionNode(Node):
     def _publish_maneuver_flags(self, now):
         """회피 가능 판정 발행 — lidar가 신선하고 장애물이 기동 가능 거리일 때만 True.
         (lidar 없이는 측방 여유를 확인할 수 없으므로 False = 정지-대기 유지.)"""
-        front_d = self._effective_distance(now)
+        front_d = self._gate_distance(now)
         nudge_c = self._mnv_side * self._mnv_nudge_off
         ot_c = self._mnv_side * self._mnv_ot_off
         yolo_blocks_nudge = self._yolo_in_corridor(
@@ -318,8 +439,59 @@ class ObstacleReactionNode(Node):
             and self._mnv_min_trigger <= front_d <= self._mnv_trigger_dist
         )
         ok_base = candidate
-        nudge = bool(ok_base and self._nudge_clear and not yolo_blocks_nudge)
-        opp = bool(ok_base and self._opp_clear and not yolo_blocks_opp)
+        # 차 길이 이상 벽이면 straddle 경로(중앙선~대향) 클리어런스로 판정한다(per-scan 측면
+        # 회랑 폐기 — 전방 벽과 겹쳐 영구 False이던 버그 우회). 벽은 OVERTAKE(straddle)로 처리.
+        # [2026-06-23 롤백] 벽 straddle 비활성 → 항상 단순 nudge/overtake 판정으로 복귀.
+        # 벽 인식 모드는 nudge를 끄고 까다로운 straddle_clear만 허용해 회피가 안 됐음("못피해").
+        wall_straddle = False
+        if wall_straddle:
+            nudge = False
+            opp = bool(ok_base and self._straddle_clear)
+        else:
+            # [2026-06-23 데모: 대향차로 무시] 전방 장애물이 회피 가능 거리에 있으면 좌측/대향
+            # 클리어 여부와 무관하게 항상 좌측 회피(nudge) 발화 → 차로로 튀어나온 주차차도 비킴.
+            # 충분히 비키도록 maneuver_nudge_offset_m를 크게(common.yaml) 둔다. 대향차 평가 안 함.
+            nudge = bool(ok_base)
+            opp = bool(ok_base and self._opp_clear and not yolo_blocks_opp)
+        # 보행자 안전 가드: 전방 경로(YOLO 회랑)에 사람이 신선하게 잡히면 회피를 금지한다.
+        # nudge/opp를 끄면 FSM이 OBSTACLE_STOP→NUDGE/OVERTAKE로 못 가고 정지를 유지(차는 사람을
+        # 비켜가지 않고 멈춘다). 차량(car)은 영향 없음 — 주차차 회피 유지. range=0이면 가드 비활성.
+        yolo_fresh = (self._last_det_time is not None
+                      and now - self._last_det_time <= self._det_timeout)
+        person_guard = (self._person_no_avoid_range > 0.0 and self._yolo_is_person
+                        and yolo_fresh
+                        and self._yolo_in_corridor(self._yolo_corridor_half,
+                                                   max_x=self._person_no_avoid_range))
+        if person_guard:
+            nudge = False
+            opp = False
+        # 회전 중(/route/turn_active)에는 회피 기동을 금지 — 후보/측방판정을 모두 끈다.
+        # FSM이 OBSTACLE_STOP→NUDGE/OVERTAKE로 못 가고, 회전 동안엔 평상 거리 게이트(정지)만
+        # 남는다. 비상 버블 정지(_on_cmd)는 그대로 유지된다.
+        if self._turn_active:
+            candidate = False
+            nudge = False
+            opp = False
+        # 진단(실차 디버깅): 전방에 장애물이 잡히는데 nudge가 안 뜨면 어느 게이트가 막는지
+        # 2초 throttle로 남긴다. 로그 없이 "왜 안 비키나"를 추적하려고 추가 — 거동 영향 없음.
+        if front_d is not None and not nudge:
+            reasons = []
+            if self._mode == 'STOP':
+                reasons.append('mode=STOP')
+            if not self._lidar_fresh(now):
+                reasons.append('/lidar_obstacles 두절(lidar_fresh=False)')
+            if front_d < self._mnv_min_trigger:
+                reasons.append(f'너무 가까움 {front_d:.2f}m<min_trigger '
+                               f'{self._mnv_min_trigger:.1f}m(정지-대기 데드존)')
+            elif front_d > self._mnv_trigger_dist:
+                reasons.append(f'아직 멈 {front_d:.2f}m>trigger {self._mnv_trigger_dist:.1f}m')
+            if person_guard:
+                reasons.append('person 가드(사람 회피금지)')
+            if self._turn_active:
+                reasons.append('turn_active=True(회전 중 회피금지)')
+            if reasons:
+                self.get_logger().warn('NUDGE 억제: ' + ', '.join(reasons),
+                                       throttle_duration_sec=2.0)
         self._maneuver_candidate = candidate
         self._candidate_pub.publish(Bool(data=candidate))
         self._nudge_pub.publish(Bool(data=nudge))
@@ -366,17 +538,31 @@ class ObstacleReactionNode(Node):
             self._timeout_stop = False
             self.get_logger().info('perception resumed → 거리 게이트로 복귀')
 
-        # 거리 게이트 (진입 stop / 해제 release 히스테리시스, 소스 통합 최소거리)
-        d = self._effective_distance(now)
+        # 거리 게이트 (진입 stop / 해제 release 히스테리시스, 소스 통합 최소거리).
+        # near/release는 중앙값 안정화 거리(d)로 플래핑을 막고, 비상(임박)만 raw 순간거리(d_raw)
+        # 를 써 단일틱이라도 임박 점이 잡히면 지연 없이 즉시 정지한다(안전).
+        d_raw = self._effective_distance(now)
+        d = self._gate_distance(now)
         self._dist_pub.publish(Float32(data=float(d) if d is not None else -1.0))
+        near = d is not None and d <= self._stop_dist
+        if not near:
+            self._near_since = None
         if not self._obstacle_stop:
-            if d is not None and d <= self._stop_dist:
-                self._obstacle_stop = True
-                self.get_logger().warn(f'OBSTACLE: dist={d:.2f}m → STOP')
+            if d_raw is not None and d_raw <= self._emergency_dist:
+                self._obstacle_stop = True            # 임박: 즉시 정지(디바운스 우회, raw)
+                self.get_logger().warn(f'OBSTACLE(임박): dist={d_raw:.2f}m → STOP')
+            elif near:
+                if self._near_since is None:
+                    self._near_since = now
+                if now - self._near_since >= self._enter_hold_s:
+                    self._obstacle_stop = True         # 진입 디바운스 충족 → 정지
+                    self.get_logger().warn(
+                        f'OBSTACLE: dist={d:.2f}m {self._enter_hold_s:.2f}s 지속 → STOP')
         else:
             lidar_clear = d is None and self._lidar_fresh(now)
             if (d is not None and d > self._release_dist) or lidar_clear:
                 self._obstacle_stop = False
+                self._near_since = None
                 self.get_logger().info(
                     f'OBSTACLE cleared (dist={d if d is not None else -1.0:.2f}m) → RESUME')
 

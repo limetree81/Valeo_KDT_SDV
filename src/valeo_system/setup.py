@@ -20,6 +20,8 @@ setup(
     license="MIT",
     entry_points={
         "console_scripts": [
+            "node_bundle = valeo_system.node_bundle:main",
+            "stopline_cam_node = valeo_system.stopline_cam_node:main",
             "lane_fusion_node = valeo_system.lane_fusion_node:main",
             "edge_optimizer_node = valeo_system.edge_optimizer_node:main",
             "kpi_logger_node = valeo_system.kpi_logger_node:main",
@@ -28,6 +30,7 @@ setup(
             "odom_to_ego_node = valeo_system.odom_to_ego_node:main",
             "init_pose_node = valeo_system.init_pose_node:main",
             "stopline_prior_node = valeo_system.stopline_prior_node:main",
+            "depth_prior_node = valeo_system.depth_prior_node:main",
             "landmark_udp_node = valeo_system.landmark_udp_node:main",
             "control_debug_node = valeo_system.control_debug_node:main",
         ],

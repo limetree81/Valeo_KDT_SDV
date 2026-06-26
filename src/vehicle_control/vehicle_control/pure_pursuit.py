@@ -107,23 +107,23 @@ def find_lookahead_point(path, proj_arclen, ld):
 
 
 def pursuit_curvature(ex, ey, eyaw, tx, ty, ld):
-    """Pure Pursuit curvature kappa = 2*sin(alpha)/Ld.
+    """Pure Pursuit curvature kappa = 2*sin(alpha)/L (L = 실제 타깃 현거리).
 
     alpha is the angle of the target in the ego body frame. Returns
     ``(kappa, alpha)``. Positive kappa = left turn. ld must be > 0.
 
-    NOTE(2026-06-18): 분모를 '실제 현(chord) 거리'로 바꾸는 게 교과서적이지만,
-    타깃이 매우 가까울 때(현거리≈0, 예: select_forward_target의 5cm 전방 폴백)
-    kappa가 폭발해 불안정해진다. ``ld`` 분모는 곡률을 lookahead 규모로 묶어
-    안정화하는 의도된 장치다. 통합테스트(SIL)가 현재 별개 사유(goal-gating vs
-    route_link_ids)로 red라 변경을 검증할 수 없어 그대로 둔다. 바꾸려면
-    max(chord, 하한) 형태로 하한을 두고 goal-driven SIL로 검증할 것.
+    [2026-06-23 bag분석 수정] 분모는 명령 Ld가 아니라 '실제 타깃 현(chord) 거리'를 쓴다.
+    회전 중 select_forward_target이 0.8~1.5m 점이 차 옆/뒤라 앞쪽 ~2m까지 스캔해 타깃을 잡는데,
+    분모에 명령 Ld(0.8)을 쓰면 곡률이 target_dist/Ld(중앙값 2배)만큼 과대→조향 폭주→12° 포화→
+    안쪽 파고듦이 실측됐다(우조향 포화 35%). 분모를 실제 현거리로 맞춰 정상화. ``ld``는 타깃이
+    매우 가까울 때(현거리≈0, 예: 5cm 전방 폴백) kappa 폭발을 막는 하한으로만 남긴다.
     """
     dx, dy = tx - ex, ty - ey
     local_x = math.cos(eyaw) * dx + math.sin(eyaw) * dy
     local_y = -math.sin(eyaw) * dx + math.cos(eyaw) * dy
     alpha = math.atan2(local_y, local_x)
-    kappa = 2.0 * math.sin(alpha) / ld
+    chord = math.hypot(dx, dy)
+    kappa = 2.0 * math.sin(alpha) / max(chord, ld)
     return kappa, alpha
 
 
@@ -188,6 +188,48 @@ def maneuver_offset_profile(s, s_start, ramp_out, hold_end, ramp_in, d):
     if s <= hold_end:
         return d
     return d * 0.5 * (1.0 + math.cos(math.pi * (s - hold_end) / ramp_in))
+
+
+def maneuver_span(s0, wall, obstacle_dist, kind, nudge_off, overtake_off,
+                  straddle_off, straddle_clear, ramp_m, clear_after, side_sign,
+                  wall_min_len=1.0):
+    """기동 오프셋 d, 진입램프 ramp_out, hold_end 계산 (순수).
+
+    wall=(d_first, d_last, y_max) 이고 길이(d_last-d_first)>=wall_min_len 이면 **연속 주차차
+    벽 모드**: 첫 차 전(d_first)에 straddle 오프셋에 도달해 **마지막 차 너머(d_last+clear_after)
+    까지 유지** → 차 사이 복귀(weaving) 방지. 오프셋은 중앙선 straddle(straddle_off)과 벽
+    침범(y_max+straddle_clear) 중 큰 값. 짧은 벽/None 이면 기존 거동(최근접 장애물 nudge/overtake).
+    반환 (d, ramp_out, hold_end). d 부호는 side_sign(left +1 / right -1).
+    """
+    use_wall = wall is not None and (wall[1] - wall[0]) >= wall_min_len
+    if use_wall:
+        d_first, d_last, y_max = wall
+        d = max(straddle_off, y_max + straddle_clear)
+        reach = max(1.0, d_first)
+        hold_far = d_last          # 마지막 차 너머까지 오프셋 유지 → 차 사이 복귀(weaving) 방지
+    else:
+        d = nudge_off if kind == "NUDGE" else overtake_off
+        reach = max(1.0, obstacle_dist)
+        hold_far = obstacle_dist
+    d *= side_sign
+    ramp_out = min(ramp_m, reach)
+    hold_end = max(s0 + hold_far + clear_after, s0 + ramp_out)
+    return d, ramp_out, hold_end
+
+
+def robust_obstacle_distance(samples, now_s, latch_s):
+    """기동 시작용 전방 장애물 거리: latch_s 창 내 양수 거리들의 중앙값. 빈 창이면 None.
+
+    ``samples`` 는 (t_s, dist>0) 리스트. 바닥/저점 반사가 회랑 안 근거리 점으로 한두 틱
+    들어와 거리가 0.x m로 튀어도(그대로 쓰면 maneuver_span의 hold_end·ramp_out이 쪼그라들어
+    실제 차에 닿기 전 중심선 복귀 → 충돌) 중앙값이 그 단일틱 outlier를 흡수한다. 위쪽
+    outlier(원거리 헛점)도 같이 거부해 과대 hold도 막는다. 지속되는 실제 근거리(다수 표본)는
+    그대로 반영된다. 장애물이 좁은 회랑서 잠깐 빠져 -1이 떠도 창의 최근 양수로 커밋한다."""
+    win = sorted(d for (t, d) in samples if now_s - t <= latch_s)
+    if not win:
+        return None
+    n = len(win)
+    return win[n // 2] if n % 2 else 0.5 * (win[n // 2 - 1] + win[n // 2])
 
 
 def offset_path(path, offset_fn):

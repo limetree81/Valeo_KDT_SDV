@@ -11,3 +11,5 @@ __pycache__/
 
 # vendored package with its own git history
 /src/sllidar_ros2/
+*.db3
+tools/rosbag2_*/

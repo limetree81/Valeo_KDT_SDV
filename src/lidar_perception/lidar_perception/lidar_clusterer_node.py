@@ -68,12 +68,21 @@ class LidarClustererNode(Node):
         # markers between scans.
         self.declare_parameter("marker_height_m", 0.3)
         self.declare_parameter("marker_lifetime_s", 0.2)
+        # Vehicle self-mask in the LiDAR frame: rear returns are irrelevant for
+        # forward obstacle stop, and the near centre rectangle is the car body.
+        self.declare_parameter("self_mask_front_m", 0.5)
+        self.declare_parameter("self_mask_half_width_m", 0.25)
+        self.declare_parameter("drop_rear_points", True)
 
         self.eps = float(self.get_parameter("eps").value)
         self.min_samples = int(self.get_parameter("min_samples").value)
         self.frame_id = self.get_parameter("frame_id").value
         self.marker_height_m = float(self.get_parameter("marker_height_m").value)
         self.marker_lifetime_s = float(self.get_parameter("marker_lifetime_s").value)
+        self.self_mask_front_m = float(self.get_parameter("self_mask_front_m").value)
+        self.self_mask_half_width_m = float(
+            self.get_parameter("self_mask_half_width_m").value)
+        self.drop_rear_points = bool(self.get_parameter("drop_rear_points").value)
 
         scan_topic = self.get_parameter("scan_topic").value
         obstacles_topic = self.get_parameter("obstacles_topic").value
@@ -85,9 +94,11 @@ class LidarClustererNode(Node):
 
         self.get_logger().info(
             "lidar_clusterer up: %s -> %s (PointCloud2) + %s (MarkerArray), "
-            "DBSCAN(eps=%.2f, min_samples=%d)"
+            "DBSCAN(eps=%.2f, min_samples=%d), self_mask front=%.2fm half=%.2fm "
+            "drop_rear=%s"
             % (scan_topic, obstacles_topic, markers_topic,
-               self.eps, self.min_samples)
+               self.eps, self.min_samples, self.self_mask_front_m,
+               self.self_mask_half_width_m, self.drop_rear_points)
         )
 
     def _on_scan(self, msg):
@@ -96,6 +107,9 @@ class LidarClustererNode(Node):
             msg.ranges, msg.angle_min, msg.angle_increment,
             msg.range_min, msg.range_max,
         )
+        points = clustering.filter_self_points(
+            points, self.self_mask_front_m, self.self_mask_half_width_m,
+            self.drop_rear_points)
         clusters = clustering.cluster_points(points, self.eps, self.min_samples)
         self.cloud_pub.publish(self._to_pointcloud(clusters, frame, msg.header.stamp))
         self.markers_pub.publish(self._to_markers(clusters, frame, msg.header.stamp))

@@ -82,6 +82,8 @@ def _setup(context, *args, **kwargs):
             "maneuver_overtake_offset_m": float(s["maneuver_overtake_offset_m"]),
             "maneuver_ramp_m": float(s["maneuver_ramp_m"]),
             "maneuver_clear_after_m": float(s["maneuver_clear_after_m"]),
+            "maneuver_obstacle_latch_s": float(s["maneuver_obstacle_latch_s"]),
+            "maneuver_lookahead_min_m": float(s["maneuver_lookahead_min_m"]),
         }]))
 
     # safety gate: pure_pursuit(/path_tracker/cmd_raw) -> obstacle_reaction
@@ -152,6 +154,7 @@ def _setup(context, *args, **kwargs):
             "scan_timeout_ms": float(s["fsm_scan_timeout_ms"]),
             "camera_timeout_ms": float(s["fsm_camera_timeout_ms"]),
             "obstacle_input_timeout_s": float(s["fsm_obstacle_input_timeout_s"]),
+            "nudge_commit_grace_ticks": int(s["fsm_nudge_commit_grace_ticks"]),
             "event_log_path": s["fsm_event_log"],
         }],
         remappings=[("/system_metrics", "/perception/inference_latency_ms")]))

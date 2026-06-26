@@ -2,7 +2,8 @@
 """pure_pursuit_node: Pure Pursuit path tracker -> STM32 control command.
 
 Subscribes /reference_path (nav_msgs/Path from hd_path_node) and an ego pose
-(PoseStamped), runs Pure Pursuit, and publishes the control command on
+(PoseStamped; /ego_pose is the rear-axle base_link after GPS lever-arm correction),
+runs Pure Pursuit, and publishes the control command on
 /path_tracker/cmd_raw as std_msgs/Float32MultiArray. obstacle_reaction_node
 (valeo_can_bridge) gates it to /path_tracker/cmd, which can_bridge_node /
 sil_vehicle_sim consume. The command layout/units were
@@ -149,10 +150,45 @@ def target_in_body(ex, ey, eyaw, target):
     return local_x, local_y, math.hypot(dx, dy)
 
 
-def select_forward_target(path, arclen, start_station, ld, ex, ey, eyaw):
-    """Pick a lookahead point that is in front of the vehicle when possible."""
+def _first_bend_station(path, arclen, s0, s1, turn_rad):
+    """s0~s1 구간에서 경로 접선이 s0 접선 대비 turn_rad 넘게 꺾이는 첫 arclen. 없으면 None.
+    [2026-06-23] 코너컷 방지용: 급커브 전엔 lookahead가 코너 너머를 미리 조준하지 않게 한다."""
+    n = len(path)
+    if n < 3:
+        return None
+
+    def seg_head(i):
+        return math.atan2(path[i + 1][1] - path[i][1], path[i + 1][0] - path[i][0])
+
+    i0 = 0
+    for i in range(n - 1):
+        if arclen[i + 1] > s0:
+            i0 = i
+            break
+    h0 = seg_head(i0)
+    for i in range(i0, n - 1):
+        if arclen[i] > s1:
+            break
+        dh = abs(((seg_head(i) - h0 + math.pi) % (2.0 * math.pi)) - math.pi)
+        if dh > turn_rad:
+            return max(s0, arclen[i])
+    return None
+
+
+def select_forward_target(path, arclen, start_station, ld, ex, ey, eyaw,
+                          corner_turn_deg=None, corner_min_ahead_m=0.5):
+    """Pick a lookahead point that is in front of the vehicle when possible.
+
+    corner_turn_deg(설정 시): proj~proj+ld 안에 그보다 급한 커브가 있으면 타깃 station을 그
+    코너로 당겨(단 proj+corner_min_ahead_m 하한) 코너 너머 조준을 막는다 → 코너에 도달해서야
+    회전 조향 시작(코너컷·조기회전 완화). 기본 None이면 기존 동작 그대로(직선 Ld=0.8 유지)."""
     total = arclen[-1]
     station = min(total, start_station + ld)
+    if corner_turn_deg is not None:
+        sb = _first_bend_station(path, arclen, start_station, station,
+                                 math.radians(corner_turn_deg))
+        if sb is not None:
+            station = min(total, max(sb, start_station + corner_min_ahead_m))
     target = point_at_arclen_cached(path, arclen, station)
     local_x, local_y, dist = target_in_body(ex, ey, eyaw, target)
     if local_x > 0.05 or station >= total:
@@ -191,6 +227,10 @@ class PurePursuitNode(Node):
         # 정본: common.yaml pp_lookahead_min_m/pp_lookahead_max_m (동기 유지).
         self.declare_parameter("lookahead_min", 0.8)       # m, SIL-tuned for 11 deg
         self.declare_parameter("lookahead_max", 1.2)       # m
+        # [2026-06-23] 코너컷 방지: lookahead 안에 이보다 급한 커브가 있으면 타깃을 코너로 당겨
+        # 코너 너머 조준을 막는다(0=비활성). 직선 Ld(0.8)은 그대로 — 코너에서만 더 늦게 꺾음.
+        self.declare_parameter("pp_corner_clamp_turn_deg", 0.0)
+        self.declare_parameter("pp_corner_clamp_min_ahead_m", 0.5)
 
         # --- speed: operating range is 3~5 km/h (docs/00_project-overview.md).
         # Default to the conservative low end, 3 km/h = 0.833 m/s.
@@ -237,6 +277,20 @@ class PurePursuitNode(Node):
         self.declare_parameter("maneuver_overtake_offset_m", 1.0)
         self.declare_parameter("maneuver_ramp_m", 2.5)         # 코사인 램프 길이
         self.declare_parameter("maneuver_clear_after_m", 1.0)  # 장애물 지나 유지 거리
+        # 연속 주차차 벽(/maneuver/wall_span)이 있으면 벽 끝까지 straddle 유지(weaving 방지).
+        self.declare_parameter("maneuver_straddle_offset_m", 0.9)  # 중앙선 straddle 오프셋
+        self.declare_parameter("maneuver_straddle_clear_m", 0.5)   # 벽 침범(y_max) 위 추가 여유
+        self.declare_parameter("maneuver_wall_min_len_m", 1.0)     # 이 길이↑ 벽만 straddle(단일박스 제외)
+        # 기동 시작용 장애물 거리 latch 유효시간(s). 장애물이 좁은 회랑에서 잠깐
+        # 빠져 obstacle_distance가 -1이 돼도, 이 시간 안의 최근 양수 거리로 기동을
+        # 시작한다 — 짧게 깜빡이는 NUDGE에도 실행기가 커밋해 복귀 램프를 돌린다.
+        self.declare_parameter("maneuver_obstacle_latch_s", 1.0)
+        # 기동 중에만 적용하는 lookahead 하한(m). 짧은 Ld는 측위 잔차(작은 CTE)를 큰
+        # 곡률로 증폭해 조향이 좌한계로 포화(bag150935: NUDGE 중 -30° 포화). 기동 경로는
+        # 코사인 램프로 완만해 긴 Ld의 '코너 조기조준' 부작용이 없으므로 기동 한정으로 키운다.
+        # 평상 주행 Ld는 불변. 단 전방 잔여경로가 충분할 때만 적용(아래 _tick 가드) —
+        # 짧은 경로서 긴 Ld가 타깃을 경로끝/뒤로 보내 후방가드 풀락(시작 우회전)을 막는다.
+        self.declare_parameter("maneuver_lookahead_min_m", 2.0)
 
         # --- rate: report output is /cmd_vel at 20 Hz (docs/project-report.md). ---
         self.declare_parameter("control_rate_hz", 20.0)
@@ -268,6 +322,10 @@ class PurePursuitNode(Node):
         self.lookahead_offset = float(self.get_parameter("lookahead_offset").value)
         self.lookahead_min = float(self.get_parameter("lookahead_min").value)
         self.lookahead_max = float(self.get_parameter("lookahead_max").value)
+        _cc = float(self.get_parameter("pp_corner_clamp_turn_deg").value)
+        self.corner_clamp_turn_deg = _cc if _cc > 0.0 else None
+        self.corner_clamp_min_ahead_m = float(
+            self.get_parameter("pp_corner_clamp_min_ahead_m").value)
         self.target_speed_mps = float(self.get_parameter("target_speed_mps").value)
         self.wheelbase_m = float(self.get_parameter("wheelbase_m").value)
         self.max_steer_rad = math.radians(float(self.get_parameter("max_steer_deg").value))
@@ -298,6 +356,16 @@ class PurePursuitNode(Node):
         self.maneuver_overtake_offset_m = float(self.get_parameter("maneuver_overtake_offset_m").value)
         self.maneuver_ramp_m = float(self.get_parameter("maneuver_ramp_m").value)
         self.maneuver_clear_after_m = float(self.get_parameter("maneuver_clear_after_m").value)
+        self.maneuver_straddle_offset_m = float(
+            self.get_parameter("maneuver_straddle_offset_m").value)
+        self.maneuver_straddle_clear_m = float(
+            self.get_parameter("maneuver_straddle_clear_m").value)
+        self.maneuver_wall_min_len_m = float(
+            self.get_parameter("maneuver_wall_min_len_m").value)
+        self.maneuver_obstacle_latch_s = float(
+            self.get_parameter("maneuver_obstacle_latch_s").value)
+        self.maneuver_lookahead_min_m = float(
+            self.get_parameter("maneuver_lookahead_min_m").value)
 
         # --- runtime state ---
         self.path = None     # ACTIVE path (기동 중엔 오프셋 경로), list of (x, y)
@@ -317,6 +385,8 @@ class PurePursuitNode(Node):
         self._cte_prev = None     # m, for the derivative term
         self._behavior = None       # /behavior_state 최신값
         self._obstacle_dist = None  # /obstacle_distance 최신값(m, -1=없음)
+        self._obstacle_dist_win = []  # 최근 양수 거리 (t_s, dist) 창 — 기동 시작거리 중앙값용
+        self._wall = None           # (d_first,d_last,y_max) 연속 주차차 벽 또는 None
         self._mnv = None            # 활성 기동 {kind, hold_end, end} or None
         self._mnv_phase = "IDLE"    # IDLE | PASS | RETURN | DONE
 
@@ -331,6 +401,8 @@ class PurePursuitNode(Node):
         self.create_subscription(Bool, "/goal_cancel", self._on_goal_cancel, 10)
         self.create_subscription(String, "/behavior_state", self._on_behavior, 10)
         self.create_subscription(Float32, "/obstacle_distance", self._on_obstacle_distance, 10)
+        self.create_subscription(
+            Float32MultiArray, "/maneuver/wall_span", self._on_wall_span, 10)
         if self.lane_follow_enable:
             topic = self.get_parameter("lane_center_deviation_topic").value
             self.create_subscription(Float32, topic, self._on_lane, 10)
@@ -415,6 +487,22 @@ class PurePursuitNode(Node):
 
     def _on_obstacle_distance(self, msg):
         self._obstacle_dist = float(msg.data)
+        if self._obstacle_dist > 0.0:
+            now_s = self.get_clock().now().nanoseconds * 1e-9
+            self._obstacle_dist_win.append((now_s, self._obstacle_dist))
+            self._obstacle_dist_win = [
+                (t, d) for (t, d) in self._obstacle_dist_win
+                if now_s - t <= self.maneuver_obstacle_latch_s]
+
+    def _on_wall_span(self, msg):
+        """연속 주차차 벽 [valid,d_first,d_last,y_max,n]. valid=0이면 None."""
+        # [2026-06-23] 벽(우측 차 run)은 hold 연장 용도로만 사용(오프셋은 단순 nudge 유지). 다중 차
+        # weaving 방지: _update_maneuver가 wall d_last까지 hold_end를 밀어 차 사이 복귀를 막는다.
+        d = msg.data
+        if len(d) >= 5 and d[0] >= 0.5:
+            self._wall = (float(d[1]), float(d[2]), float(d[3]))
+        else:
+            self._wall = None
 
     # ----- avoidance maneuver executor -----
     def _maneuver_reset(self):
@@ -425,22 +513,32 @@ class PurePursuitNode(Node):
         self.path = path
         self._path_s = pp.cumulative_arclen(path) if path is not None else None
 
-    def _maneuver_start(self, kind):
+    def _maneuver_start_distance(self):
+        """기동 시작에 쓸 전방 장애물 거리 = latch_s 창 내 양수 거리들의 중앙값.
+
+        순간값을 그대로 쓰면 바닥/저점 반사 한두 틱(거리 0.x m)에 span(hold_end·ramp_out)이
+        쪼그라들어 실제 차 전에 복귀→충돌하므로, 중앙값으로 단일틱 튐을 흡수한다. 좁은
+        회랑서 잠깐 빠져 -1이 떠도 창의 최근 양수로 커밋한다(pp.robust_obstacle_distance)."""
+        now_s = self.get_clock().now().nanoseconds * 1e-9
+        return pp.robust_obstacle_distance(
+            self._obstacle_dist_win, now_s, self.maneuver_obstacle_latch_s)
+
+    def _maneuver_start(self, kind, obstacle_dist):
         """기준 경로에 측방 오프셋 프로파일을 입혀 활성 경로로 교체."""
         ex, ey, _ = self.ego
         proj = project_ego_cached(self._base_path, self._base_path_s, ex, ey)
         s0 = proj["arclen"]
-        d = (self.maneuver_nudge_offset_m if kind == "NUDGE"
-             else self.maneuver_overtake_offset_m)
-        if self.maneuver_side == "right":
-            d = -d
-        # 진입 램프는 가용 도움닫기(장애물까지 거리)에 맞춰 줄인다 — 짧은 램프는
-        # 추종기를 조기 포화시켜 풀랙 선회(물리적 최대 횡이동)로 동작한다.
-        # 복귀 램프는 여유가 있으므로 파라미터 길이 그대로.
-        ramp_out = min(self.maneuver_ramp_m, max(1.0, self._obstacle_dist))
+        # 오프셋·램프·hold_end 계산(순수). 벽 있으면 마지막 차(d_last)까지 straddle 유지 →
+        # 차 사이 복귀(weaving) 방지. 진입 램프는 가용 도움닫기에 맞춰 줄여 짧은 램프는
+        # 추종기를 조기 포화시켜 풀랙 선회로 동작한다. 복귀 램프는 파라미터 길이 그대로.
+        side_sign = -1.0 if self.maneuver_side == "right" else 1.0
+        d, ramp_out, hold_end = pp.maneuver_span(
+            s0, self._wall, obstacle_dist, kind,
+            self.maneuver_nudge_offset_m, self.maneuver_overtake_offset_m,
+            self.maneuver_straddle_offset_m, self.maneuver_straddle_clear_m,
+            self.maneuver_ramp_m, self.maneuver_clear_after_m, side_sign,
+            self.maneuver_wall_min_len_m)
         ramp_in = self.maneuver_ramp_m
-        hold_end = max(s0 + self._obstacle_dist + self.maneuver_clear_after_m,
-                       s0 + ramp_out)
         self._set_active_path(pp.offset_path(
             self._base_path,
             lambda s: pp.maneuver_offset_profile(s, s0, ramp_out, hold_end,
@@ -449,29 +547,44 @@ class PurePursuitNode(Node):
         self._mnv_phase = "PASS"
         self._cte_integral = 0.0
         self._cte_prev = None
+        src = ("WALL[%.1f~%.1f]" % (self._wall[0], self._wall[1])
+               if self._wall is not None else "obs@+%.2f" % (obstacle_dist or 0.0))
         self.get_logger().warn(
             f"MANEUVER {kind} start: offset={d:+.2f}m s0={s0:.2f} "
-            f"obstacle@+{self._obstacle_dist:.2f}m hold_end={hold_end:.2f}")
+            f"{src} hold_end={hold_end:.2f}")
 
     def _update_maneuver(self):
         """행동 FSM 상태에 따라 기동 시작/진행/복귀. self._mnv_phase 갱신."""
         beh = self._behavior
         if self._mnv is None:
+            start_dist = self._maneuver_start_distance()
             if (beh in ("NUDGE", "OVERTAKE") and self._base_path
-                    and self._obstacle_dist is not None and self._obstacle_dist > 0.0):
-                self._maneuver_start(beh)
+                    and start_dist is not None and start_dist > 0.0):
+                self._maneuver_start(beh, start_dist)
             return
         # 활성 기동: 원본 경로 기준 진행도로 위상 판단
         ex, ey, _ = self.ego
         s = project_ego_cached(self._base_path, self._base_path_s, ex, ey)["arclen"]
+        # [2026-06-23] 긴 벽(연속 주차차) 한 번에 straddle: 기동 중 전방에 차 run(wall)이 계속
+        # 보이면 hold_end를 그 끝(현재 arclen + d_last + clear)까지 계속 밀어 벽 중간 복귀를 막는다.
+        # 벽이 끝나면(전방 wall 사라짐) 연장이 멈추고 1회 복귀. 벽 중간 재회피로 차로 이탈/위치상실 방지.
+        wall_present = (self._wall is not None
+                        and (self._wall[1] - self._wall[0]) >= self.maneuver_wall_min_len_m)
+        if wall_present:
+            ext = s + self._wall[1] + self.maneuver_clear_after_m
+            if ext > self._mnv["hold_end"]:
+                self._mnv["hold_end"] = ext
+                self._mnv["end"] = ext + self.maneuver_ramp_m
         if s >= self._mnv["end"]:
             self._mnv_phase = "DONE"
         elif s >= self._mnv["hold_end"]:
             self._mnv_phase = "RETURN"
         else:
             self._mnv_phase = "PASS"
-        # FSM이 기동을 중단시킴(버블 정지 등) 또는 완료 후 LANE_FOLLOW 복귀
-        if beh not in ("NUDGE", "OVERTAKE", "RESUME"):
+        # FSM이 기동을 중단시킴(버블 정지 등) 또는 완료 후 LANE_FOLLOW 복귀. 단 벽이 아직 앞에
+        # 있으면 behavior가 잠깐 빠져도(장애물이 회랑서 빠져 LANE_FOLLOW) 기동을 유지 — 벽 끝까지
+        # straddle하고, 벽이 없고 behavior도 빠질 때만 복귀(벽 중간 재회피 방지).
+        if beh not in ("NUDGE", "OVERTAKE", "RESUME") and not wall_present:
             done = self._mnv_phase == "DONE"
             self._set_active_path(self._base_path)
             self._maneuver_reset()
@@ -535,9 +648,23 @@ class PurePursuitNode(Node):
         ld = pp.lookahead_distance(v_cmd, self.lookahead_gain,
                                    self.lookahead_offset, self.lookahead_min,
                                    self.lookahead_max)
+        # [2026-06-24] 회피 기동 중 과조향(-30° 좌한계 포화, bag150935) 완화: 짧은 Ld가
+        #   측위 잔차를 큰 곡률로 증폭하므로 기동 중에만 Ld 하한을 올린다(평상 Ld 불변).
+        #   가드: 전방 잔여경로가 하한+여유(lookahead_min) 이상일 때만 — 짧은/소멸 경로
+        #   (교차로·라우트소실, 0624 롤백 원인)서 긴 Ld가 타깃을 경로끝/뒤로 보내 후방가드
+        #   풀락(시작 우회전)을 거는 걸 막는다. 잔여가 모자라면 평상 Ld로 폴백.
+        #   [2026-06-24 b] PASS(진입)에만 적용 — 포화는 진입의 짧은 램프에서만 난다. 복귀(RETURN)
+        #   램프는 6m로 완만해 긴 Ld가 필요 없고, 오히려 2m 앞(이미 중심 복귀쪽)을 조준해 복귀
+        #   경로를 가로질러 우측 오버슈트(KPI 154121: RESUME 중 path_err +2.15m→투영 lock 상실,
+        #   "복귀 너무 빨라 방향 잃음")를 냈다. RETURN은 평상 Ld로 램프를 충실히 추종한다.
+        if (self._mnv is not None and self._mnv_phase == "PASS"
+                and remaining >= self.maneuver_lookahead_min_m + self.lookahead_min):
+            ld = max(ld, self.maneuver_lookahead_min_m)
         target, target_station, target_lx, target_ly, target_dist, target_reselected = (
             select_forward_target(self.path, self._path_s, proj["arclen"], ld,
-                                  ex, ey, eyaw)
+                                  ex, ey, eyaw,
+                                  corner_turn_deg=self.corner_clamp_turn_deg,
+                                  corner_min_ahead_m=self.corner_clamp_min_ahead_m)
         )
         # --- lateral lane-follow (item 2): shift the look-ahead target onto the
         #     camera lane centre. Replaces the removed ego-snap (odom_to_ego) and the
@@ -548,14 +675,19 @@ class PurePursuitNode(Node):
             and (self.get_clock().now() - self._last_lane_time).nanoseconds * 1e-9
             <= self.lane_dev_timeout_s
         )
-        if self.lane_follow_enable and self.lane_dev is not None and lane_fresh:
+        # [2026-06-23] 회피 기동(NUDGE/OVERTAKE) 중엔 lane_follow를 끈다: 차가 의도적으로 차선을
+        #   벗어나는데 차선추종이 차선중심으로 도로 당겨 기동과 싸워(steer +30°↔-7° 출렁) 복귀가
+        #   지저분해진다(bag185852). 기동 중엔 offset을 0으로 감쇠, 기동 끝나면 자동 재개.
+        maneuver_active = self._mnv is not None
+        if (self.lane_follow_enable and not maneuver_active
+                and self.lane_dev is not None and lane_fresh):
             self._lane_offset = lateral_lane_offset(
                 self.lane_dev, self.lane_dev_sign, self._lane_offset,
                 self.lane_offset_alpha, self.lane_offset_max_m)
             self._last_gap_warn = None
         else:
             self._lane_offset += self.lane_offset_alpha * (0.0 - self._lane_offset)
-            if self.lane_follow_enable:
+            if self.lane_follow_enable and not maneuver_active:
                 self._warn_lane_gap()
         if abs(self._lane_offset) > 1e-6:
             nx, ny = self._target_left_normal(target_station)

@@ -68,6 +68,30 @@ def scan_to_xy(ranges, angle_min, angle_increment, range_min, range_max):
     return xy
 
 
+def filter_self_points(points, front_m=0.5, half_width_m=0.25, drop_rear=True):
+    """Drop LiDAR returns from the vehicle body around the sensor.
+
+    The mask removes rear points when requested and removes only the near
+    vehicle-body rectangle in front of the sensor. Farther centreline obstacles
+    are preserved.
+    """
+    points = np.asarray(points, dtype=float)
+    if points.size == 0:
+        return np.empty((0, 2), dtype=float)
+
+    keep = np.ones(points.shape[0], dtype=bool)
+    if drop_rear:
+        keep &= points[:, 0] > 0.0
+    if front_m > 0.0 and half_width_m > 0.0:
+        self_box = (
+            (points[:, 0] > 0.0)
+            & (points[:, 0] <= front_m)
+            & (np.abs(points[:, 1]) <= half_width_m)
+        )
+        keep &= ~self_box
+    return points[keep]
+
+
 def cluster_points(points, eps=0.3, min_samples=5):
     """DBSCAN-cluster an Nx2 point array into a list of Cluster.
 

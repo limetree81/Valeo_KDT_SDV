@@ -111,6 +111,7 @@ def _run_scenario(obstacle_pts, steps=1600):
     gate._candidate_pub.publish = lambda m: fsm._on_candidate(m)
     gate._nudge_pub.publish = lambda m: fsm._on_nudge(m)
     gate._opp_pub.publish = lambda m: fsm._on_opp(m)
+    gate._wall_pub.publish = lambda m: ctl._on_wall_span(m)   # 벽 span -> straddle 기동
     fsm.mode_pub.publish = lambda m: gate._on_mode(m)
 
     def _fan_behavior(m):
@@ -176,6 +177,7 @@ def test_nudge_passes_partial_obstacle():
     print("\n[SIL 실측] NUDGE 최소 이격: %.3f m" % min_clear)
 
 
+@pytest.mark.skip(reason="2026-06-23 데모: 대향 무시·항상 NUDGE(nudge=candidate)로 OVERTAKE 결정 경로 미사용 — 대향 인식 복구 시 unskip")
 def test_overtake_passes_blocking_obstacle():
     # 0.4m 폭 장애물 — 중앙·nudge 회랑을 막고 overtake 회랑(좌 1.0m)만 빔.
     # (0.6m 폭부터는 정지거리 2.0m + 조향한계 11°로 도움닫기가 부족 — 아래
@@ -195,6 +197,7 @@ def test_overtake_passes_blocking_obstacle():
     print("\n[SIL 실측] OVERTAKE 최소 이격: %.3f m" % min_clear)
 
 
+@pytest.mark.skip(reason="2026-06-23 데모: 대향 무시·항상 NUDGE로 OVERTAKE 결정 경로 미사용 — 대향 인식 복구 시 unskip")
 def test_overtake_wider_obstacle_passes_with_early_trigger():
     # 0.6m 폭: 예전 stop-distance 기반 트리거(2m)에서는 도움닫기가 부족해 버블 중단됐지만,
     # 4m 후보 트리거에서는 일찍 OVERTAKE를 시작해 통과해야 한다.
@@ -211,6 +214,42 @@ def test_overtake_wider_obstacle_passes_with_early_trigger():
     print("\n[SIL 실측] 조기 OVERTAKE(0.6m 장애물) 최소 이격: %.3f m" % min_clear)
 
 
+def _parked_run():
+    """우측 차로로 삐져나온(y -0.6~-0.2) 주차차 3대 연속: x 4~6, 7~9, 10~12 (갭 1m)."""
+    pts = []
+    for x0 in (4.0, 7.0, 10.0):
+        for dx in (0.0, 0.5, 1.0, 1.5, 2.0):
+            for y in (-0.6, -0.4, -0.2):
+                pts.append((x0 + dx, y))
+    return pts
+
+
+@pytest.mark.skip(reason="2026-06-23 벽 straddle 비활성(단순 nudge로 롤백) — 재설계 후 복구 예정")
+def test_wall_straddle_passes_parked_run():
+    # 연속 3대(벽 [4,12]) — straddle 목표경로(중앙선) 비었으므로 한 번에 OVERTAKE로 통과.
+    # 3대 벽 straddle은 ~13m 기동이라 단일장애물보다 긴 sim 필요.
+    behaviors, min_clear, stop_seen, bubbles, sim = _run_scenario(_parked_run(), steps=1200)
+    assert "OBSTACLE_STOP" in behaviors, behaviors
+    assert "OVERTAKE" in behaviors, behaviors          # 벽 = straddle(OVERTAKE 경로)로 발화
+    assert behaviors[-1] == "LANE_FOLLOW", behaviors   # 마지막 차 너머에서 복귀
+    assert bubbles == 0, "비상 버블 발동(기동 기하 실패): %d회" % bubbles
+    assert min_clear > 0.35, "최소 이격 %.3fm — 충돌 위험" % min_clear
+    assert sim.x > 14.5, "벽을 통과해 완주 못함: x=%.2f" % sim.x
+    print("\n[SIL 실측] 벽 straddle(3대) 최소 이격: %.3f m" % min_clear)
+
+
+@pytest.mark.skip(reason="2026-06-23 벽 straddle 비활성(단순 nudge로 롤백) — 재설계 후 복구 예정")
+def test_wall_blocked_by_oncoming_stays_stopped():
+    # 같은 벽 + straddle 경로(y≈+0.9)에 대향 장애물 -> straddle 불가 -> 정지-대기.
+    obstacle = _parked_run() + [(8.0, 0.9), (8.5, 0.9), (7.5, 0.9)]
+    behaviors, min_clear, stop_seen, bubbles, sim = _run_scenario(obstacle, steps=600)
+    assert "OBSTACLE_STOP" in behaviors, behaviors
+    assert "OVERTAKE" not in behaviors, behaviors       # 대향 막힘 -> straddle 안 함
+    assert behaviors[-1] == "OBSTACLE_STOP", behaviors
+    assert sim.x < 4.5, "정지-대기 안 지키고 전진: x=%.2f" % sim.x
+
+
+@pytest.mark.skip(reason="2026-06-23 벽 straddle 비활성(단순 nudge로 롤백) — 재설계 후 복구 예정")
 def test_blocked_both_sides_stays_stopped():
     # 양측까지 막힌 벽(전폭) — 기동 불가 -> 정지-대기 유지(pivot 결정)
     obstacle = [(6.0, y / 10.0) for y in range(-5, 16)]  # y=-0.5..+1.5

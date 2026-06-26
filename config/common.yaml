@@ -43,7 +43,10 @@ shared:
   # [실측필요] 좌/우 비대칭 조향 한계. 내부 자전거모델 기준 left=+, right=-.
   #   CAN 명령은 부호가 반대라 왼쪽 최대 조향은 음수 명령으로 송신된다.
   max_steer_left_deg: 30.0
-  max_steer_right_deg: 11.0
+  # [2026-06-23 정정] 8°로 줄였다 되돌림. bag 분석: route 우회전 최소반경 2.50m=필요조향 13.1°인데
+  #   우측 한계 12°(R2.74m)라 이미 포화·언더슈트(못 꺾어 넓게 나감) → 줄이면 악화. 원복(12.0).
+  #   (근본은 경로가 차 조향한계보다 급함 — 한계 상향 또는 경로 평활화 검토 필요. 인계.)
+  max_steer_right_deg: 12.0
   # [실측] 윤거(좌우 바퀴 거리). can_bridge_node 오도메트리 yaw 계산용.
   #   전륜 윤거 0.48 m, 후륜 윤거 0.50 m(실측). 후륜 인코더 오도메트리 기준이라 0.50 m를 쓴다.
   wheel_track_m: 0.495
@@ -59,12 +62,17 @@ shared:
   left_count_per_wheel_rev: 6713.273
   right_count_per_wheel_rev: 6425.887
   # [환경] 운용 속도(목표). docs/00_project-overview: 3~5 km/h. 보수적 하단 3 km/h.
-  target_speed_mps: 0.833      # 3.0 km/h
+  target_speed_mps: 0.8333      # 3.0 km/h
   # 목적지 정지 반경(m). docs 수치 없음 — 저속 정지 허용오차. [확인필요]
-  goal_radius_m: 1
+  # [2026-06-22] 1.0→0.5: slow_radius를 1.0으로 줄였는데 goal_radius도 1.0이면 ramp가 들어갈
+  #   공간이 없어(goal_reached가 remaining<=1.0서 먼저 발동) 급정지. ramp가 생기게 goal_radius<
+  #   slow_radius 로 둠. 부수효과로 목적지에 더 가까이 정지(도착 정밀도↑).
+  goal_radius_m: 0.5
   # 목적지 접근 감속 램프: slow_radius 안에서 잔여거리 비례 감속, min_speed 하한.
-  #   docs 수치 없음 — [확인필요] 실차 정지 품질 보고 튜닝. 정지는 goal_radius 컷이 담당.
-  pp_slow_radius_m: 2.0
+  # [2026-06-22] 2.0→1.0: 3km/h에서 목적지 2m 전부터 기어가 "엄청 감속"으로 느껴짐. 1.0으로
+  #   줄여 감속구간 절반(마지막 1m, 실효 ramp [1.0,0.5]). 별개 이슈: reference_path가 9% 확률로
+  #   목적지보다 ~2m 짧게 끊겨 먼데도 조기감속(hd_path goal 투영 버그, 미수정).
+  pp_slow_radius_m: 1.0
   pp_min_speed_mps: 0.2
   # Pure Pursuit 횡오차 PID 잔차 보정(report §3.3: "PID는 잔차 보정에만").
   #   무잡음 SIL에선 잔차가 없어 이득 검증 불가 — 기본 0(=순수 PP, 기존 검증 동작).
@@ -72,11 +80,22 @@ shared:
   pp_cte_kp: 0.0
   pp_cte_ki: 0.0
   pp_cte_kd: 0.0
-  # look-ahead 하한/상한(m). 문서 앵커 0.4m는 조향한계 실측(11°, 최소회전반경 3.1m)
-  #   이전 값 — Ld=0.4는 SIL에서 한계 사이클(잔여 진동 0.187m), 0.8로 9배 개선(0.021m).
-  #   [SIL실측 2026-06-10] 3~5km/h에선 사실상 Ld=0.8 상수. 실차 재튜닝 가능.
+  # look-ahead 하한/상한(m). 타깃 선정 거리(proj+Ld). 0.8 원복.
+  #   [2026-06-23] 과조향 근본은 Ld가 아니라 pursuit_curvature 분모 불일치였음(거기서 실제 현거리로
+  #   수정). 1.5로 올렸더니 긴 Ld가 코너를 미리 조준해 '너무 일찍 회전'을 유발(실차 관찰) → 0.8 원복.
+  #   이제 분모 수정이 과조향을 막으므로 짧은 Ld가 안전(코너 도달해서 꺾음). <0.8만 직선 진동(SIL).
+  #   Ld는 pursuit_curvature 분모의 근접-폭발 방지 하한으로도 쓰임.
   pp_lookahead_min_m: 0.8
-  pp_lookahead_max_m: 1.2
+  pp_lookahead_max_m: 1.0
+  # [2026-06-23] 코너클램프: 코너 너머 미리 조준 방지용으로 넣었으나, bag분석 결과 진짜 근본은
+  #   Ld/현거리 분모 불일치(위 lookahead 주석)였음. 클램프는 긴 Ld의 코너 선조준과 상충하므로 끔(0).
+  #   [2026-06-24 검증·유지0] 우회전 증상 재발로 20° 재활성 시도했으나, HD맵 전 라우트의 Ld0.8당
+  #   bend는 1.5m 초급커브(링크 A223CE004031, 30°) 빼고 ≤12°(반경≥3.8m). bag 105245 우회전
+  #   구간 직접기하: path Ld당 bend p99=2.6°(turn 중 max0.1°) → 8°·20° 모두 무발동(0/537).
+  #   결론: 이 라우트 gentle 코너엔 안전한 임계로 작동 불가. 조기회전→인도 원인은 lookahead
+  #   코너컷이 아니라 큰 횡오차(우회전 구간 ego가 centerline서 3~8m 이탈)일 가능성. 0 유지.
+  pp_corner_clamp_turn_deg: 0.0
+  pp_corner_clamp_min_ahead_m: 0.5
   # [2026-06-19] Stanley류 헤딩 정렬 항: 내부조향 += heading_gain·(경로접선−현재헤딩).
   #   차선이 끊겨도 차가 경로 방향에 정렬된 채 가게 한다(횡보정이 쉬는 동안 방향 유지).
   #   부호: he>0(경로가 헤딩보다 좌측) → 좌조향(+).
@@ -88,8 +107,19 @@ shared:
   pp_heading_gain: 0.3
   # 장애물 정지 게이트(obstacle_reaction_node): /detections(YOLO 단안 거리) 기준 소프트 정지.
   #   진입: dist <= stop / 해제: dist > release (히스테리시스, release > stop 유지). [확인필요] 실차 튜닝 전.
-  obstacle_stop_distance_m: 2.0
-  obstacle_release_distance_m: 3.0
+  # [2026-06-24] 넛지 데드존 수정: stop(2.0) < maneuver_min_trigger(3.0)이라 2m에서 멈추면
+  #   넛지 창[min_trigger, trigger]=[3,5]이 닫혀 OBSTACLE_STOP→NUDGE 전이가 구조적으로 불가
+  #   ("정지만 하고 안 비킴", 실차 dead-zone 로그 다발). stop을 min_trigger 위로 올려 멈춘 자리
+  #   (d≈정지거리)가 넛지 창 안에 들게 → 라이다 잠깐 끊겨 굴러가며 넛지를 놓쳐도 standstill서
+  #   회피 가능. min_trigger=3.0이 램프 확보거리(~2.5m)라 3.3m 정지면 ramp_out도 충분.
+  obstacle_stop_distance_m: 3.3
+  obstacle_release_distance_m: 4.3      # stop 위로 유지(히스테리시스 1.0m), trigger(5.0) 아래
+  # [2026-06-21] obstacle_stop 진입 디바운스: ~1.9m 순간 라이다 점 1개에 stop이 0.2s 깜빡이던
+  #   stop-go 저크 제거(bag: 정상주행 91회 발동 중 96%가 <1s). d<=stop_distance가 이 시간 지속해야
+  #   정지(저속 0.83m/s라 0.25s=0.2m 추가, 3.3→~3.1m서 정지). emergency_dist 이내는 즉시(우회).
+  #   0이면 즉시(기존 동작). 디바운스 깜빡임 잔존 시 상향.
+  obstacle_stop_enter_hold_s: 0.25
+  obstacle_emergency_dist_m: 1.0     # 이내는 임박으로 보고 디바운스 없이 즉시 정지
   # /detections confidence 최소값(미만이면 장애물로 보지 않음).
   obstacle_confidence_threshold: 0.4
   # 탐지 두절 fail-safe: 마지막 /detections 수신 후 이 시간 넘기면 정지(yolo 10Hz 하트비트 기준
@@ -97,22 +127,62 @@ shared:
   obstacle_detection_timeout_s: 0.4
   # LiDAR 폴백 게이트(/lidar_obstacles, laser 프레임 전방 회랑): 회랑 반폭과
   #   LIDAR_ONLY 모드의 점군 두절 정지 시간. [확인필요] 실차에서 회랑 폭·laser 방위 확인.
-  obstacle_corridor_half_width_m: 0.45
-  obstacle_lidar_timeout_s: 1.0
+  # [2026-06-22] 0.45→0.30. bag162125 라이다 432정지순간 분석: 정지의 91%가 회랑 가장자리
+  #   (median |y|=0.44)=차 옆 물체 오인, 중앙 정면물체 1%뿐. 0.45는 차반폭0.275보다 0.17m 넓어
+  #   차가 지나갈 옆물체(연석·길가)에 헛멈춤. 0.30=차반폭0.275+여유0.025로 정면만 봄.
+  obstacle_corridor_half_width_m: 0.35
+  # YOLO 정지 게이트 전용 회랑 반폭(m). LiDAR(정밀)용 0.30을 단안 YOLO에 그대로 쓰면 박스중심
+  #   기반 거친 각도 탓에 정중앙이 아닌 전방 물체가 회랑 밖으로 빠져 '봤는데 안 멈춤'이 났다.
+  #   YOLO 게이트만 차로폭 수준(0.9=폭1.8m)으로 넓혀 경로상 보행자/차량을 잡는다. LiDAR 회랑·회피
+  #   판정은 corridor_half(0.30) 그대로라 옆물체 헛멈춤·라이다 튜닝 영향 없음. [확인필요] 실차 튜닝.
+  obstacle_yolo_corridor_half_width_m: 0.9
+  obstacle_lidar_timeout_s: 2.0
+  # [2026-06-22] 바닥/넓은면 반사 거부: 전방 최근접점의 같은거리(±tol)대에 y가 이 폭 이상
+  #   퍼지면 바닥/벽으로 보고 장애물 제외(실물체는 횡 국소). bag142126: 중앙 OBSTACLE_STOP
+  #   214/214가 정중앙 2m 바닥반사→헛멈춤. 적용 시 헛멈춤 69→1(99% 제거, 재생검증).
+  obstacle_ground_y_span_m: 2.0
+  obstacle_ground_range_tol_m: 0.25
+  obstacle_ground_reject_x_max_m: 4.0
   # 회피 기동(NUDGE/OVERTAKE, 행동 FSM 연동) — 판정은 게이트, 실행은 pure_pursuit.
   #   인터페이스: docs/decisions/2026-06-10_fsm-control-interface.md.
   #   [확인필요] 전부 SIL 튜닝값 — 실차(조향한계 11°, 정지거리 2m, 코스 차로폭) 검증 전.
   maneuver_side: left                 # 회피 방향(데모 코스 협의: 좌측 회피/추월)
-  maneuver_nudge_offset_m: 0.6        # NUDGE 측방 오프셋
-  maneuver_overtake_offset_m: 1.0     # OVERTAKE(반대 차로) 오프셋 — 코스 차로폭 확인 전 가정
-  maneuver_ramp_m: 2.5                # 오프셋 코사인 램프 길이
+  # [2026-06-23] 0.7→1.2: 차로로 튀어나온 주차차를 비키려면 0.7론 부족(차반폭0.275+튀어나온폭+여유).
+  #   대향 무시 데모라 크게 잡음. 실차서 더 비켜야 하면 1.4~1.6까지 상향(차로폭 한도 내). 튜닝값.
+  # [2026-06-23] 1.2→0.8: 우측 차 회피 시 좌측으로 1.2m나 빠져 너무 크게 돈다(실차). 작은 차
+  #   (반폭 0.275m)엔 0.8m면 튀어나온 차 클리어. 못 비키면(클립) 0.9~1.0으로 상향. tunable.
+  maneuver_nudge_offset_m: 0.8        # NUDGE 측방 오프셋(튀어나온 차 회피)
+  maneuver_overtake_offset_m: 1.2     # OVERTAKE(반대 차로) 오프셋 — 코스 차로폭 확인 전 가정
+  # [2026-06-23] 2.5→3.5→4.5. [2026-06-24] 4.5→6.0. ramp_in(복귀)=이 값 전체, ramp_out(진입)=
+  #   min(이값, reach)이고 reach=max(1,obstacle_dist)≤트리거5.0라 6.0으로 올려도 진입은 안 변하고
+  #   복귀 램프만 길어진다(깨끗한 레버). bag185852 실측: 4.5에선 복귀가 우조향 한계(-12°)에 포화돼
+  #   DONE 시점 +0.19m 잔류→차로 옆에 굳음(lane 재획득 의존). 복귀를 더 완만히(우12° 안)해 DONE에
+  #   기하학적으로 offset 0 도달시키려 6.0으로 추정 상향. [확인필요] 실차에서 DONE 잔류 보고 재튜닝.
+  maneuver_ramp_m: 6.0                # 복귀 램프 길이(진입은 reach로 캡; 복귀 우조향 12° 안에 들게)
   maneuver_clear_after_m: 1.0         # 장애물 지나 오프셋 유지 거리
+  # [2026-06-24] 짧게 깜빡이는 NUDGE 커밋: 장애물이 좁은 회랑서 잠깐 빠져
+  #   obstacle_distance가 -1이 돼도 이 시간(s) 안의 최근 양수 거리로 기동을 시작 →
+  #   실행기가 PASS로 진입해 복귀 램프를 돌린다(미커밋으로 0.2초 깜빡이던 것 수정).
+  maneuver_obstacle_latch_s: 1.0      # 기동 시작용 장애물 거리 latch 유효시간
+  # [2026-06-24] 기동 중에만 적용하는 lookahead 하한. 짧은 Ld(0.8)가 측위 잔차를 큰 곡률로
+  #   증폭해 NUDGE 중 조향 -30° 좌한계 포화(bag150935). 기동 경로는 코사인 램프라 긴 Ld의
+  #   부작용(코너 조기조준)이 없음. 전방 잔여경로가 (이값+pp_lookahead_min) 이상일 때만 적용 →
+  #   짧은/소멸 경로서 후방가드 풀락(시작 우회전, 0624 롤백 원인) 방지. [확인필요] 실차 재생.
+  maneuver_lookahead_min_m: 2.0
   maneuver_nudge_range_m: 8.0         # nudge 측방 회랑 검사 전방 범위
   maneuver_overtake_range_m: 12.0     # overtake 회랑 검사 범위(마주오는 차로라 길게)
   maneuver_bubble_long_m: 0.6         # 기동 중 비상 버블(전방 박스) 길이
   maneuver_bubble_half_m: 0.30        # 버블 반폭(차폭 절반 0.275m + 여유)
-  maneuver_trigger_distance_m: 4.0     # 회피 후보 감지 거리(stop 2.0m보다 앞에서 FSM 준비)
-  maneuver_min_trigger_dist_m: 1.5    # 장애물이 이보다 가까우면 기동 불가(정지-대기)
+  # [2026-06-23] 4.0→5.0: YOLO가 차를 ~5m서 봄. 트리거가 4m면 더 가까이서 기동 시작→램프 압축
+  #   →조향 포화. 5.0이면 5m서 시작해 3.5m 램프 full 확보(reach=min(ramp,obstacle_dist)). 일찍 비킴.
+  maneuver_trigger_distance_m: 5.0     # 회피 시작 거리(YOLO 탐지 ~5m서 램프 확보하며 시작)
+  # [2026-06-23] 1.5→3.0: 이보다 가까우면 1.2m offset 램프를 30° 안에 못 넣어 조향포화→클립.
+  #   램프 확보되는 [3.0,5.0]m에서만 회피 시작, 더 가까우면 정지(무리한 회피로 박느니 정지가 안전).
+  maneuver_min_trigger_dist_m: 3.0    # 이보다 가까우면 기동 불가(정지-대기) — 램프 확보 거리
+  # 보행자 안전: 전방 경로(YOLO 회랑)에 사람(person)이 이 거리 안에 잡히면 회피(NUDGE/OVERTAKE)
+  #   금지 → 정지 유지. 차는 사람을 비켜가지 않고 멈춘다. 차량(car)은 영향 없음(주차차 회피 유지).
+  #   bag112136 검증: 사람이 정중앙 0.5~2.0m인데 회피로 통과하던 205프레임 → 정지 교정. 0=비활성.
+  person_no_avoid_range_m: 5.0
 
   # ---------------------------------------------------------------------------
   # 3. CAN 버스
@@ -131,6 +201,19 @@ shared:
   # 정상 제어 프레임 사이에 speed=0 holdover를 끼워 넣어 stop/go 진동을 만들 수 있다.
   # 실차 안전상 마지막 명령을 오래 끌고 가지 않도록 임시 1.5s로 재검증한다.
   can_command_timeout_ms: 1500
+  # [2026-06-22] 런치부스트(can_bridge): 정지마찰 깨기=발로 차야 가던 것 대체. bag142126: LANE_FOLLOW
+  #   서 cmd>0인데 wheel~0 최장8.2s(저속PWM이 정지마찰 못깸). ★안전: cmd>=go_min(상류가 가라=무장애물)
+  #   일 때만 부스트, estop·timeout(cmd=0)은 자동 제외. stall persist 후 일시 속도↑, 움직이면 복귀.
+  launch_boost_enable: true
+  launch_go_min_mps: 0.05       # cmd 이 이상이어야 '가라' 명령으로 봄
+  launch_stall_speed_mps: 0.05  # 휠 이 미만이면 정지(stall)
+  launch_persist_s: 0.3         # stall 이 시간 지속 후 부스트(정상 가속 오발동 방지)
+  launch_max_s: 1.5             # 한 펄스의 부스트 on 지속
+  launch_cooldown_s: 0.5        # 펄스 사이 off(쉼), 후 재시도(bag153603: 단발 포기 5/8 멈춤→펄스 재시도)
+  # ★펌웨어(main.c) speed_to_duty: duty% = speed_mmps*100/MAX_SPEED_MMPS(=1000). 즉 1.0m/s=100%duty가
+  #   상한, 그 이상은 펌웨어서 클램프(무효). 순항 0.833=83%duty라 부스트 헤드룸은 83→100%뿐.
+  #   bag153603서 100%duty(boost≥1.0)로도 5/8 못 깸 → 크기 한계. 펄스 재시도(매 펄스 인러시 트랜션트)로 보완.
+  launch_boost_mps: 1.0         # 펌웨어 100%duty 상한. >1.0은 클램프돼 무효
   # [결정] 0x010 단일 송신자 = can_bridge. UI E-Stop 요청(0x200 Estop_Command)은
   #   ui_command_node가 /ui/estop_request로 올리고, can_bridge가 latch 후 0x010으로 송신한다.
   #   DBC 2026-06-12 업데이트로 Command_Id=4는 Reserved화 → E-Stop 요청은 Estop_Command 단일 경로.
@@ -178,12 +261,33 @@ shared:
   gps_max_horizontal_covariance_m2: 25.0
   gps_max_vertical_covariance_m2: 100.0
   gps_max_datum_distance_m: 5000.0
+  # --- idea B 회전 모드 (turn_comparator, eng-note 2026-06-21_turn-dr-mode) -------------
+  #   1단계(비교기): 관측전용. hd_path가 /route/turn_active·/route/turn_state·
+  #     /localization/route_departure 발행. 임계는 bag 16:24 사전튜닝값(회전 yaw median 5°/s).
+  turn_mode_enable: true
+  turn_arm_deg: 35.0              # route 순헤딩변화 > 이값 = 회전 기대(R)
+  turn_yaw_rate_on_dps: 4.0       # EMA yaw-rate > 이값 = 실제 회전(A). 직진 p90 2.1 < 4 < 회전 5
+  turn_yaw_rate_ema_alpha: 0.1    # raw gyro 스파이크 평활(시정수 ~0.2s)
+  turn_min_speed_mps: 0.05        # 정지 판정(parked만 거름). 저속 RC카라 0.3은 너무 큼
+  turn_window_base_m: 4.0         # 불확실성 윈도우 반폭 = base + drift_rate*직전anchor후거리
+  turn_window_drift_rate: 0.15
+  turn_window_max_m: 20.0
+  turn_enter_persist_s: 0.3       # TURN_DR 진입 디바운스
+  route_departure_persist_s: 2.0  # swerve/botched 이탈 래치
+  #   2단계(GPS 게이팅, 액추에이션): ★기본 OFF. 관측 GO/NO-GO + 휠 sanitizer 라이브검증
+  #     통과 후에만 true. true면 turn_active 동안 GPS 수평 cov→1e6(EKF가 GPS 무시, IMU+휠 DR).
+  gps_gate_enable: true           # [2026-06-22 적용] 회전중 GPS끄기(idea B) ON. 전제충족: 헤딩불가침
+                                  #   (gps_enu_bridge orientation=단위+cov무시, 위치cov만 상향) + 휠
+                                  #   sanitizer(wheel_v_max 3.0, dt게이트) 구현. turn_active 동안 GPS
+                                  #   수평 cov→1e6, EKF가 GPS 위치 무시·IMU+휠 DR. ★실차 라이브 미검증.
+  gps_turn_covariance_m2: 1.0e6
+  gps_gate_timeout_s: 0.5         # turn_active 미수신 시 게이트 해제(fail-safe: GPS 복원)
   # GPS 헤딩프레임 lever-arm 보정(odom_to_ego_node): corrected = antenna - R(yaw)·(fwd,left).
-  #   [2026-06-19 제거] 8m/-3m는 물리 안테나 거리가 아니라 GPS/georef 오차를 헤딩프레임
-  #   상수로 흡수하던 실험값이었는데, 헤딩따라 회전해 회전 중 ego를 왜곡시켰다. 0으로 끄고
-  #   GPS는 공분산 상향(위 5.0)으로 불신, 횡은 lane_correct/lane_follow가 잡는다.
-  gps_lever_forward_m: 0.0
-  gps_lever_left_m: 0.0
+  #   [실측 2026-06-24] base_link/제어 기준점은 후륜축 중심. GPS 안테나는 차량 중심 기준
+  #   앞 0.18m, 우 0.13m이고 후륜축은 차량 중심보다 뒤 0.33m → 후륜축 기준 앞 0.51m,
+  #   좌측 기준 left=-0.13m. 과거 8m/-3m는 GPS/georef 오차 흡수용 실험값이라 사용 금지.
+  gps_lever_forward_m: 0.51
+  gps_lever_left_m: -0.13
   # [2026-06-19 ON, 맵매칭 측위] /ego_pose 차선 횡측위 보정(odom_to_ego): 차선이 검출되면
   #   ego의 횡위치를 헤딩 게이팅으로 고른 "내 진행방향 차로중심선" + lane_dev 위에 올린다.
   #   GPS 횡은 버린다(차선이 횡의 진실). 어느 중심선이냐는 헤딩 게이팅으로 고르므로(대향
@@ -191,14 +295,71 @@ shared:
   #   지속 GPS편향 +0.5m에도 TRUE 횡오차 0.000m(완전 제거), +2m 편향으로 대향이 더 가까워도
   #   대향 미흡착. ★주의: 이건 "차선+헤딩으로 고른 올바른 차로에 올리기"라 OK. 과거 문제였던
   #   "GPS만 보고 아무 중심선에 붙기"와는 다름. lane_follow(아래)는 OFF(이중보정 금지).
-  #   차선 끊김 구간은 ego가 EKF로 잠깐 복귀(단기 DR 보강은 후속 과제).
+  #   차선 끊김 구간은 hold(아래) 동안 횡 DR, 초과 시 HD 중심선 map-matching으로 유지.
   lane_correct_enable: true
-  lane_correct_max_m: 4.0
-  lane_correct_heading_max_error_deg: 90.0
+  lane_correct_max_m: 12.0   # [2026-06-21 실차] GPS 횡오차/드리프트 8~9.6m 측정(190943 정지) -> 4.0 cap이
+                             #   카메라의 차로중심선 보정을 막아 ego가 4~5.6m 벗어남. 횡오차 커버하도록 상향
+                             #   (배포철학=GPS횡 버리고 차선에 올림). 라이브 튜닝: ros2 param set lane_correct_max_m
+  # 차로보정 오프셋 변화율 제한(m/s). lane_correct가 중심선 전환·lane_dev 급변·fresh↔stale
+  #   토글 때 ego를 최대 lane_correct_max_m만큼 즉시 텔레포트시키던 것을 흡수(2026-06-20 replay
+  #   분석: /ego_pose 점프 최대 ~4m, EKF /odometry/global은 매끄러움 → 점프원은 lane_correct).
+  #   base(EKF) 운동엔 미적용이라 실제 차량 이동(전/후진·재배치)은 그대로 통과. <=0이면 비활성.
+  lane_correct_slew_rate_mps: 2.0
+  lane_correct_heading_max_error_deg: 50.0   # [2026-06-21 실차] 90°는 회전 중 직교 교차로 중심선까지
+                             #   후보 허용 -> lane_correct가 거기로 순간 매핑(좌회전 튐, 실측 헤딩차 117°).
+                             #   50°로 좁혀 교차/대향 제외(직진·회전차로 유지). 라이브: ros2 param set 가능.
   # 차선 끊김 시 단기 횡 DR 유지(초): lane_dev가 lane_dev_timeout_s를 넘겨도 이 시간까진 마지막
   #   lane_dev를 유지한 채 ego를 차로중심선에 올린다(GPS 횡 복귀 방지). 초과 시 EKF 복귀+경고.
   #   12V 저속이라 수초 유지는 drift 미미. SIL 검증(test_lane_gap_hold_sil).
   lane_gap_hold_s: 2.0
+  # [2026-06-19] hold 초과(stale) 시 EKF/GPS 복귀 대신 HD 차로중심선 map-matching으로 횡 유지.
+  #   두절의 대부분은 교차로/회전/횡단보도 통과(차선이 원래 없는 구간)라, 그동안 raw GPS
+  #   드리프트(rosbag 측정 3~9m)를 따라가 출렁이던 것을 막는다. 마지막 lane_dev 유지.
+  #   가드(map_match_max_m)보다 가까운 헤딩게이팅 중심선이 있을 때만 적용, 없으면 EKF 복귀.
+  #   SIL(rosbag replay): 움직이는 stale 커버리지 57~85%, 차로 점핑 0%. 실차 미검증.
+  lane_gap_map_match_enable: true
+  lane_gap_map_match_max_m: 3.5
+  # [2026-06-20] ego_pose 안정화 2가지(odom_to_ego). 데모 오작동 시 enable=false로 끌 것.
+  #   (1) 입력 GPS 점프 게이트: /odometry/global이 정지 중 GPS 멀티패스로 한 틱 수 m 텔레포트
+  #       하면 한계로 clamp(per-step 한계 이하). 한계=max(v_max, 최근 wheel_v)*dt + margin.
+  #       clamp는 target으로 수렴(영구정지 없음); max_reject 초과 연속 clamp는 지속불일치 WARN만.
+  jump_gate_enable: true
+  jump_gate_v_max_mps: 1.0          # ESTIMATE: 실차 튜닝 필요 (12V 차 정지시 한계 floor)
+  jump_gate_margin_m: 0.15          # bag근거: 이동중 global per-tick 잔차 p99 5~8cm → 적정(여유)
+  jump_gate_max_reject_count: 10    # ESTIMATE: 실차 튜닝 필요
+  # bag발견: /wheel/odom에 비현실 스파이크(31~33 m/s 엔코더 글리치)가 게이트 한계를 부풀려 GPS 점프
+  #   통과시킴. 게이트용 wheel_v를 이 상한으로 clamp(실측 max~2.2 + 여유). 정상속도는 무영향.
+  jump_gate_wheel_v_max_mps: 3.0    # bag근거(실측 wheel_v max 2.2 m/s)
+  # [2026-06-21] 휠속 새니타이저(can_bridge_node) — EKF 입력 정제. 2026-06-21 bag분석: 후반주행
+  #   EKF 발산(filtered_v 60~218m/s, 위치 14~16km) 근원은 엔코더 카운트가 아니라 CAN 콜백 버스트로
+  #   인한 dt 붕괴(1ms)→linear_x=delta_s/dt 폭발(5~122m/s, 거리는 정상). jump_gate(ego 다운스트림)론
+  #   못 막음. dt 붕괴/비물리 속도 프레임은 /wheel/odom 발행 스킵(위치적분 유지, EKF coast).
+  wheel_dt_min_s: 0.004    # ESTIMATE: dt 붕괴 거부 하한. nominal dt 12~20ms. 오프라인 검증: 정상세션 스킵 0.3~0.5%
+  wheel_v_max_mps: 3.0     # ESTIMATE: 속도 백스톱. 설계max 1.39(5km/h), 실측 p99.9=2.7. 발행후 v max 2.0~2.9
+  #   (2) sticky + 종방향 topology 후보 제약: [2026-06-21 기본 OFF] 회전/저속서 ±90° 헤딩게이트가
+  #       반대/교차 링크 허용→sticky가 락해 ego를 반대차선 ~4m 끌어당기는 회귀(190943 ablation 확인).
+  #       이득(평행차로 failure B)은 SIL뿐·필드 미재현. sticky를 링크heading 기준 게이트로 고친 뒤 재도입.
+  route_constrain_enable: false
+  topology_path: ~/ros2_ws/maps/route_topology_2023.json
+  # [2026-06-21] heading 일관성 검출(odom_to_ego). 채택 차로중심선 tangent와 ego yaw 불일치로
+  #   (1) snap 가중 스케일: 정상주행(|err|<=full)은 완전 snap, botched-turn은 un-snap해 ego가 실제
+  #       이탈을 드러냄(은폐 해제→pure_pursuit 복귀 시도 가능). (2) 지속 이탈이면 플래그 발행
+  #       (/localization/corridor_departure Bool) → failsafe FSM이 STOP 에스컬레이트(소비자 배선 필요).
+  #   임계 근거: 2026-06-21 bag 정상주행 실측(med 6.5°, p99 25°, max 31°, >35° 지속 0s; 이탈주행 >35° 10s).
+  #   heading은 읽기만(검출용), EKF yaw 불변. 측위 불건강(jump_gate 지속clamp) 시 자동 보류. 끄려면 enable=false.
+  heading_consistency_enable: true
+  heading_snap_full_deg: 20.0           # 이하=완전 snap(정상 p95)
+  heading_snap_zero_deg: 35.0           # 이상=un-snap+이탈검출 set 임계(정상 지속도달 0)
+  corridor_departure_persist_s: 1.5     # >zero_deg 지속 시 이탈 latch(정상 최장 0s vs 이탈 10s)
+  heading_consistency_min_speed_mps: 0.2
+  reacquire_dist_m: 3.5             # ESTIMATE: 실차 튜닝 필요
+  #   재획득 디바운스: 짧은 차선 flicker는 sticky 유지, 긴 gap 후에만 전체 재획득. 또한 전체
+  #   중심선 스캔을 이 간격당 1회로 제한(차선 이탈 시 매 틱 전체 스캔 방지 -> CPU·점프 안정).
+  reacquire_debounce_s: 1.0         # ESTIMATE: 실차 튜닝 필요
+  #   조건 기반 재획득: (A) GPS 신뢰 시(점프게이트 clamp 중 아님)에만 전체 재획득 -> 나쁜 GPS로
+  #   옆차로 오선택 차단. (B) 정지 중엔 현재 링크 고수(지터 재선택 방지).
+  reacquire_require_trusted_gps: true
+  reacquire_min_speed_mps: 0.2      # ESTIMATE: 실차 튜닝 필요
   prefer_gps_heading: true
   gps_heading_timeout_ms: 500.0
   gps_heading_speed_threshold_mps: 0.2
@@ -244,6 +405,12 @@ shared:
   #   유향 그래프)가 1차 방어이고 이 게이트는 보조 안전장치. ⚠출발 시 헤딩이 90° 넘게
   #   틀어져 있으면 시작 링크 후보가 없어 경로 미생성(정지 대기) — 대향 차로 매칭보다 안전.
   start_heading_max_error_deg: 90.0
+  # [2026-06-19] ego 최근접 링크가 directed 그래프의 막다른 stub(turn pocket/한방향 종점)이면
+  #   Dijkstra가 아무 데도 못 가 라우팅이 통째로 실패한다(rosbag: 'A223CE004291 unreachable'
+  #   733회 — start가 reach=1, 2.46m 옆 through 차로는 reach=569). ego 근처 N개 후보를 가까운
+  #   순으로 시도해 goal에 닿는 첫 링크를 start로 쓴다.
+  route_start_candidates: 5
+  route_start_candidate_max_m: 15.0
   # [2026-06-19 item 3] 종방향 station dead-reckoning: 엔코더(/wheel/odom)로 경로상 진행
   #   거리를 누적해 종방향 제어 기준으로 삼는다(EKF/GPS는 횡·모니터링용). 초기 1회만 ego
   #   투영으로 seed. Pi 랜드마크(정지선) 통과 시 HD 정지선 station으로 slew 리셋(드리프트
@@ -251,6 +418,36 @@ shared:
   use_station_dr: true
   station_reset_slew_frames: 10    # 랜드마크 리셋 점프를 이 프레임 수에 걸쳐 부드럽게 흡수
   landmark_match_window_m: 8.0     # 통과 이벤트를 ±이 거리 안 HD 정지선에만 매칭
+  # [2026-06-21] 정지선이 "이 경로 것"으로 인정되는 perp거리. 정지선 중점은 차로폭 절반(~3.0~3.5m)
+  #   만큼 차로중심선에서 떨어져 3.0은 경계서 클립(154444 on-route 0개). 4.0이면 2개(stations 0·23.5)
+  #   정상 포함, 다른 도로 정지선은 >30m라 무영향(거리분포 4~30m 공백). HD 정지선은 2023으로 교체됨
+  #   (extract_2023_stoplines.py: 2018 stop 레이어→2023 surfacelinemark 기하추출 94개, 갭 station 보완).
+  landmark_on_route_max_m: 4.0
+  # [2026-06-22] 정지선 후진 오매칭 차단: 통과이벤트가 현 station보다 이만큼 이상 뒤 정지선에
+  #   매칭되면(이미 지난 정지선 재앵커) 거부. bag: 리셋 11건중 8건이 5~8m 후진 yank(90053/90054).
+  landmark_reset_backward_max_m: 3.0
+  # [2026-06-22] 정지선 전진 점프 차단: target이 현 station보다 이만큼 이상 '앞'이면 거부(조기/먼
+  #   정지선 오매칭 → station·ego 앞섬 → 우회전 조기 → 보행길 충돌). bag192932: 90053이 매번
+  #   233→240.62(+7.5m) 점프, 90054는 ±2m 정상. 3.0이면 90053 거부·90054 통과. ★실차 미검증.
+  landmark_reset_forward_max_m: 3.0
+  # [2026-06-22] station-ego 발산 재seed: DR station이 ego 실제 route투영과 이만큼 이상 벌어지면
+  #   (정지선 핀/DR드리프트로 station이 차와 어긋남→path가 차서 떨어져 조기감속, bag094915 27%
+  #   220핀) ego로 재seed. 정상 DR오차~1m엔 미발동. 0=비활성.
+  station_ego_max_div_m: 3.0
+  # [2026-06-22] 정지선 리셋을 ego pose 종방향에도 반영(B): hd_path Δ발행→odom_to_ego slew적용.
+  ego_lon_reset_enable: true
+  # [2026-06-23] 단발 정지선 리셋 arm 창(종방향). 통과 이벤트 시 ego 추정 station이 HD 정지선에서
+  #   이 거리 안일 때만 발화. 기존 3.0은 Pi 조기 오검출 거부용이었으나, 노출 수정으로 Pi가 실제
+  #   통과 순간에만 발화하게 됨 → 창을 넓혀 종방향 누적오차(>3m)가 커도 리셋이 발화해 고치게 한다
+  #   (3m였을 땐 오차>창이면 정작 리셋이 막혀 우회전 조기→차로이탈. 닭-달걀 해소).
+  landmark_single_shot_arm_window_m: 10.0
+  # [2026-06-19] station 리셋에 쓸 이벤트 종류. HD맵엔 정지선만 있고 횡단보도 지오메트리가 없어
+  #   Pi의 crosswalk/unknown은 매칭 대상이 없는데도 가장 가까운 정지선으로 리셋되어 station을
+  #   망가뜨린다(rosbag: 92이벤트 중 unknown 41~69%, 같은 정지선에 53회 반복 리셋=톱니 루프).
+  #   stopline만 허용. 빈 리스트면 전 종류 허용(레거시).
+  landmark_reset_event_types: ["stopline"]
+  # 같은 정지선으로 리셋 후 station이 이만큼 멀어지기 전엔 재리셋 안 함(반복 리셋 톱니 차단).
+  landmark_reset_cooldown_m: 5.0
   # HD좌표→로컬프레임 오프셋.
   #   [차량GPS 검증 2026-06-18] 차로중심선 확정점 6개(B~G, 차량 실측 ego)로 검증.
   #   네이버 12점 값(-657.3878,-190.1039)이 이미 정확함을 확인 — 추가 보정 (ΔE-0.37,
@@ -272,8 +469,19 @@ shared:
   # ---------------------------------------------------------------------------
   # [문서고정] DBSCAN (§3.4.2). 튜닝 가능하나 docs 기본값.
   dbscan_eps: 0.3
-  dbscan_min_samples: 5
+  # [2026-06-22] 5→8: 광활지 라이다 false stop 완화. 작은 가짜 점군은 장애물로
+  #   살리지 않고, 실제 장애물처럼 여러 빔이 지속적으로 맞는 물체 위주로 통과시킨다.
+  dbscan_min_samples: 8
+  # 차량 self-mask(lidar_clusterer): laser 프레임 기준 후방은 버리고, 전방 0.50m 이내
+  # 중앙 |y|<=0.25m 박스는 차체/마운트 반사로 간주해 /lidar_obstacles에서 제거한다.
+  # 이 마스크는 가까운 차체 박스만 제거하므로 0.50m보다 먼 정면 장애물은 유지된다.
+  lidar_self_mask_front_m: 0.50
+  lidar_self_mask_half_width_m: 0.25
+  lidar_drop_rear_points: true
   # [문서고정] 점유 그리드 (§3.4.4).
+  # [2026-06-21] 기본 OFF — /occupancy_grid 구독자 없음(costmap 미완)인데 CPU ~35%·160MB 소모.
+  #   장애물은 /lidar_obstacles→obstacle_reaction 경로. costmap 도입 시 true.
+  occupancy_grid_enable: false
   occupancy_resolution_m: 0.05
   occupancy_l_occ: 0.85
   occupancy_l_free: -0.40
@@ -291,6 +499,17 @@ shared:
   # [2026-06-19 item 4] 정면 카메라 정지선 거리 prior 처리 주기(Hz). GPU를 YOLO26과
   #   공유하므로 저주기. 정지선 prior 윈도우 근처에서만 의미 있고, sparse flow만 돈다.
   stopline_prior_rate_hz: 4.0
+  # [2026-06-21] RT-MonoDepth-S(ms 메트릭) 라이브 종방향 거리 — 필드 테스트용. enable=true면 실행.
+  #   기본 모니터 전용(station_prior_enable=false → /perception/depth_forward_m만, 제어 미연결).
+  #   GPU: 단독 ~3ms/frame, 5Hz 듀티<2%. depth_scale=KITTI 5.4 기준 → 우리 카메라 맞춰 필드 보정.
+  #   검증 후 station_prior_enable=true로 hd_path 랜드마크 prior 연결 판단.
+  # [2026-06-21] OFF: depth 종방향 보정 미작동 실측확인(전방 ROI 지면거리=상수, 정지선 미감지;
+  #   station_prior=route_progress+상수, 기여~0). RAM 812MB·CPU 11% 회수. 종방향 정밀=HD 2023정지선,
+  #   정지선사이=엔코더DR, Pi백업=stopline_cam_node. /perception/depth_forward_m 소비자 없음(모니터전용).
+  depth_prior_enable: false
+  depth_prior_rate_hz: 2.0            # (depth off — 미사용)
+  depth_scale: 1.27                   # [2026-06-21 필드보정] 정지 전방 노면 3m=12.80m@5.4 -> 5.4*3/12.8
+  depth_station_prior_enable: true    # [2026-06-21] depth->station prior 연결(정지선없을때 대략적 종방향). stopline_prior CV 대체.
   # [환경] RPLIDAR C1 시리얼 (docs/03: UART 460800bps). USB 순서 대신 by-id 고정 경로를 쓴다.
   lidar_serial_port: /dev/serial/by-id/usb-Silicon_Labs_CP2102N_USB_to_UART_Bridge_Controller_c4699a05086ff01199dc4d9b1045c30f-if00-port0
   lidar_serial_baudrate: 460800
@@ -309,18 +528,26 @@ shared:
   landmark_min_conf: 60
   landmark_debounce_s: 1.0    # 좌/우·버스트 중복 통과를 이 시간 안엔 1회만 발행
   # 패킷 포맷 packet.py: 12B(<IIhBB) 또는 14B(<IIhBBh, +lane_angle_cdeg) 둘 다 허용.
-  # [2026-06-19 OFF] 제어단 차로중심 추종(pure_pursuit가 lane_dev로 lookahead 타깃 횡시프트).
-  #   횡 측위는 위 lane_correct(ego를 차로중심선에 올림)가 단일 루프로 담당하므로 OFF
-  #   (둘 다 켜면 이중보정). SIL 비교(test_redesign_sil vs test_lane_correct_sil): 지속 GPS
-  #   편향에 lane_follow는 절반(-0.25m)만, lane_correct는 완전(0.00m) 제거 — lane_correct 채택.
-  #   아래 lane_dev_sign 등은 lane_correct가 공유하므로 유지(같은 부호 규약).
-  lane_follow_enable: false
+  # 제어단 차로중심 추종(pure_pursuit가 lane_dev로 lookahead 타깃 횡시프트) = 카메라 차선을 횡제어
+  #   1순위로. [2026-06-23 K 결정] ON. 실차서 차로 진입 후 중심 못잡고 인도로 박음 → HD경로만
+  #   따라가던 걸 카메라 차선 직접 추종으로 전환.
+  #   ★주의(이중보정): lane_correct(위치보정, GPS횡 8~9.6m 드리프트 방어로 필수)도 ON이라 둘 다
+  #     차선중심으로 민다 → 횡게인 ~2배 → 진동 가능. lane_offset_max_m(1.0)·alpha(0.2) 클램프로 제한.
+  #     진동하면: lane_offset_alpha↓(0.1)·max↓, 그래도면 lane_correct authority 재검토. bag 녹화 권장.
+  #   [이전 OFF 근거] SIL서 지속 GPS편향 제거는 lane_correct가 완전(0.00m), lane_follow 절반(-0.25m)
+  #     이었음 — 단 그건 '측위' 관점. K 의도는 '실제 차선 추종'이라 HD≠실차선이면 lane_follow가 맞음.
+  lane_follow_enable: true
   # [실차확정 2026-06-18] 이 하드웨어는 차가 우드리프트일 때 lane_dev가 음수로 나온다
   #   (주행로그: 차 우로감 → lane_dev −0.08→−0.42). lane_pos_left = lane_dev_sign*lane_dev 가
   #   "차의 차로중심 대비 횡위치(좌+)"가 되도록 +1.0. (이전 측위보정의 부호와 동일 규약 유지.)
   #   ★주행 전 부호검증: 정지+차선보임 상태에서 차를 손으로 차로 오른쪽으로 밀면 타깃이
   #     왼쪽으로(=좌조향 명령, command_steer_deg 음수) 가야 정상(음의 피드백). 반대면 부호 뒤집기.
   lane_dev_sign: 1.0
+  # [2026-06-22] lane_dev 바이어스 보정(m): 차를 차로중심에 놨는데 모니터서 ego가 옆으로 매핑되면
+  #   (카메라 장착 오프셋·검출 비대칭) 그 상수 바이어스. 보정=lane_dev-offset. bag171318 median
+  #   lane_dev=-0.12(우 0.12m). ★정적 측정으로 set: 차 중앙 정지 후 /lane/center_deviation 읽어 그 값.
+  #   기본 0=무보정(잘못 넣으면 오히려 틀어지니 측정 전엔 0).
+  lane_dev_offset: 0.0
   lane_offset_max_m: 1.0       # 타깃 횡시프트 클램프(m). 한 번에 과하게 안 틀게.
   lane_offset_alpha: 0.2       # 횡시프트 저역통과(0~1, 클수록 빠름). 급조향 방지.
   # 차선 끊김(gap)이 이 시간을 넘으면 경고(throttle). 그 사이 횡보정은 0으로 감쇠하고
@@ -338,6 +565,11 @@ shared:
   lane_stale_after_ms: 120.0           # 도착 후 이 시간 내라야 "현재" 측정(~2패킷@20Hz)
   lane_hold_timeout_ms: 300.0          # 양쪽 갭 동안 마지막값 유지 한계, 이후 추정 없음
   lane_max_lateral_speed_mmps: 1500.0  # 슬루레이트 제한(한프레임 글리치 클램프), 0=비활성
+  # [2026-06-22] 단측(한쪽 차선만) 발산 클램프(mm). both는 (L-R)/2로 공통 바이어스 상쇄돼 강건
+  #   (bag171318 max 0.54m)하나, 단측은 |line_dist-centered|라 검출선 멀거나 centered 한쪽 불일치
+  #   시 차로 반폭 넘는 쓰레기값(1.06~1.3m)을 냄. bag171318: 78%가 단측. 차로 반폭으로 클램프.
+  #   ★근본은 단측 per-side centered 보정 필요(현재 1190 공용) — 측정 전 클램프로 1차 방어. 0=비활성.
+  lane_single_side_max_dev_mm: 600.0
 
   # ---------------------------------------------------------------------------
   # 8. 안전 — 운영모드 FSM (behavior_fsm)  [§3.5.2 문서고정 임계값]
@@ -348,8 +580,18 @@ shared:
   fsm_to_lidar_latency_ms: 300.0
   fsm_scan_timeout_ms: 500.0       # /scan 500ms 끊김 -> 정지
   fsm_camera_timeout_ms: 200.0     # 카메라 200ms 끊김 -> LiDAR 단독
+  # [2026-06-19] 카메라 실패측 디바운스(s): camera_ok가 이만큼 '연속' 끊겨야 LIDAR_ONLY.
+  #   rosbag: GPU idle(load 경로 죽음)인데 CPU 포화(p50 83%)로 /image_raw 간헐 두절 →
+  #   camera_timeout 200ms 단독이면 경계서 NORMAL↔LIDAR_ONLY 플래핑(129회). scan→STOP은
+  #   안전상 즉시(미적용). 근본 CPU 포화는 별도 과제.
+  fsm_sensor_fail_hold_s: 0.5
   # 행동 FSM 장애물 입력(/obstacle_stop_active, 게이트 상태 미러) 신선도(s).
   fsm_obstacle_input_timeout_s: 1.0
+  # [2026-06-24] NUDGE/OVERTAKE 진입 후 실행기(pure_pursuit)가 PASS로 진입하길
+  #   기다리는 grace tick(평가주기 10Hz 기준 5tick≈0.5s). 이 안에 장애물이 회랑서
+  #   빠져도(present False) 기동을 유지 → 실행기가 복귀 램프를 돌리게 한다. 0623 실측:
+  #   NUDGE dwell 중앙값 0.2s·status non-IDLE 1%로 복귀 램프가 안 돌던 것 수정.
+  fsm_nudge_commit_grace_ticks: 5
   # 디스인게이지/fail-safe 이벤트 영속 CSV (§3.5.2 "원인 코드와 함께 적재"). 빈값=끔.
   fsm_event_log: ~/valeo_kpi_logs/disengagements.csv
 
@@ -369,7 +611,26 @@ shared:
   kpi_log_dir: ~/valeo_kpi_logs
   kpi_log_period_s: 0.5
   # rosbag2 전체 녹화. launch에서 고대역 원시 토픽(image_raw/scan 등)은 제외한다.
-  rosbag_record: true
+  # [2026-06-21] 시각화/디버그 노드(hd_map_viz·control_debug) 게이트. 헤드리스 차량 기본 OFF
+  #   (CPU ~21%/코어 회수). rviz 디버깅 세션에서만 true.
+  viz_debug_enable: false
+  # [2026-06-21 C/POC] 경량 노드 컴포지션. true면 perception_adapter+kpi_logger를 node_bundle 한
+  #   프로세스로(프로세스 오버헤드·RAM 절감). ★GIL상 CPU 바운드는 병렬화 안 됨, 격리 상실 → 안전·무거운
+  #   노드는 절대 안 묶음. 실차 미검증이라 기본 OFF. 검증 후 안전 경량노드 확대.
+  composition_enable: false
+  # [2026-06-21] 전방 카메라 정지선 통과 백업검출(Pi 정지선 보험). 중앙게이팅+회전억제로 좌/대향
+  #   차로·회전직후 오검출 차단. /landmark/pass→hd_path가 Pi와 HD매칭+쿨다운 융합. 실차 미검증→기본 OFF.
+  jetson_stopline_backup_enable: false
+  stopline_cam_white_l_min: 190       # [오프라인튜닝 2026-06-22] turnobs /image_raw 분석: 노면 L
+  #   p50=139·밝은패치~180, 진짜 흰줄 L~197 → 160은 밝은노면 오검출(cov=1.0 false band). 190이
+  #   분리(줄 197 통과/노면 거름). 단 cam백업은 현재 OFF(jetson_stopline_backup_enable=false),
+  #   실제 정지선이벤트는 Pi발. 켤 때 적용. 바랜줄(<190)은 놓칠 수 있음=Pi가 주, cam은 안전백업.
+  stopline_cam_band_cov_min: 0.40     # 트리거 행 흰 커버리지
+  stopline_cam_center_span_min: 0.60  # 중앙게이팅: 행 연속 span ≥ ROI폭 비율(옆차로선 배제)
+  stopline_cam_turn_yaw_rate: 0.15    # rad/s 초과=회전→검출 억제
+  stopline_cam_turn_hold_s: 1.0       # 회전 직후 억제 시간
+  stopline_cam_rate_hz: 10.0
+  rosbag_record: false
   # /debug UDP 브리지 동시 실행. 필요 없으면 false.
   rosbag_record_debug_bridge: true
   # 후방 모니터 UDP 포트 (docs/03: 9003). [환경]

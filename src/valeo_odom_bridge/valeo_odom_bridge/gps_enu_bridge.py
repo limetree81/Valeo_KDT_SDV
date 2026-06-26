@@ -7,6 +7,7 @@ from rclpy.node import Node
 
 from sensor_msgs.msg import NavSatFix, NavSatStatus
 from nav_msgs.msg import Odometry
+from std_msgs.msg import Bool
 
 
 WGS84_A_M = 6378137.0
@@ -108,6 +109,20 @@ def geodetic_to_tm5179(lat_deg, lon_deg):
     return x, y
 
 
+# --- idea B 2단계 회전 GPS 게이팅 (순수, ROS 무관 — 단위테스트용) ---
+def gps_gate_active(enable, turn_active, age_s, timeout_s):
+    """회전 중 GPS 게이팅을 적용할지. enable AND turn_active AND 신선(age<=timeout).
+    age_s=None(미수신)이면 fail-safe로 False(GPS 복원)."""
+    return bool(enable and turn_active and age_s is not None and age_s <= timeout_s)
+
+
+def inflate_horizontal_cov(var_x, var_y, gate, turn_cov):
+    """게이트 ON이면 수평 공분산을 turn_cov로 인플레(EKF가 GPS 무시=DR). 수직 불변."""
+    if gate:
+        return max(var_x, turn_cov), max(var_y, turn_cov)
+    return var_x, var_y
+
+
 class GpsEnuBridge(Node):
     def __init__(self):
         super().__init__('gps_enu_bridge')
@@ -134,6 +149,18 @@ class GpsEnuBridge(Node):
         self.declare_parameter('max_horizontal_covariance_m2', 25.0)
         self.declare_parameter('max_vertical_covariance_m2', 100.0)
         self.declare_parameter('max_datum_distance_m', 5000.0)
+
+        # --- idea B 2단계: 회전 중 GPS 게이팅(공분산 인플레=DR) ----------------------------
+        # hd_path 비교기의 /route/turn_active가 True인 동안 GPS 수평 공분산을 거대값으로 올려
+        # EKF가 GPS를 무시하고 IMU+휠로 coast(dead-reckon)하게 한다(회전 중 GPS 튐 차단).
+        # ★기본 OFF — 관측 bag GO/NO-GO + 휠 sanitizer 라이브검증 통과 전엔 켜지 않는다(액추에이션).
+        self.declare_parameter('gps_gate_enable', False)
+        # 게이팅 시 적용할 수평 공분산(m²). 1e6 → σ=1000m, EKF 기여 ≈ 0.
+        self.declare_parameter('gps_turn_covariance_m2', 1.0e6)
+        self.declare_parameter('turn_active_topic', '/route/turn_active')
+        # turn_active 신선도 타임아웃(s). 이 시간 내 갱신 없으면 미수신=게이트 해제(fail-safe:
+        # 비교기가 죽어도 GPS가 영구히 꺼지지 않게 — 안전방향은 GPS 복원).
+        self.declare_parameter('gps_gate_timeout_s', 0.5)
 
         self.fix_topic = self.get_parameter('fix_topic').value
         self.odom_topic = self.get_parameter('odom_topic').value
@@ -162,6 +189,15 @@ class GpsEnuBridge(Node):
             self.get_parameter('max_vertical_covariance_m2').value
         )
         self.max_datum_distance_m = float(self.get_parameter('max_datum_distance_m').value)
+
+        # idea B 2단계 게이팅 파라미터/상태
+        self.gps_gate_enable = bool(self.get_parameter('gps_gate_enable').value)
+        self.gps_turn_covariance_m2 = float(self.get_parameter('gps_turn_covariance_m2').value)
+        self.turn_active_topic = self.get_parameter('turn_active_topic').value
+        self.gps_gate_timeout_s = float(self.get_parameter('gps_gate_timeout_s').value)
+        self._turn_active = False
+        self._turn_active_stamp = None   # 마지막 turn_active 수신 시각
+        self._gate_on = False            # 현재 게이팅 적용 여부(전환 로깅용)
 
         datum_lat = float(self.get_parameter('datum_lat').value)
         datum_lon = float(self.get_parameter('datum_lon').value)
@@ -207,6 +243,14 @@ class GpsEnuBridge(Node):
             self.odom_topic,
             10
         )
+
+        # 회전 게이팅 신호(hd_path 비교기). 게이팅 활성 시에만 구독.
+        if self.gps_gate_enable:
+            self.create_subscription(
+                Bool, self.turn_active_topic, self._on_turn_active, 10)
+            self.get_logger().warn(
+                'GPS 회전 게이팅 ON: %s=True 동안 수평 cov→%.0e m² (DR). timeout=%.1fs'
+                % (self.turn_active_topic, self.gps_turn_covariance_m2, self.gps_gate_timeout_s))
 
         self.debug_timer = self.create_timer(1.0, self.print_debug)
 
@@ -277,6 +321,17 @@ class GpsEnuBridge(Node):
             max(raw_z, self.min_vertical_covariance_m2),
         )
 
+    def _on_turn_active(self, msg):
+        self._turn_active = bool(msg.data)
+        self._turn_active_stamp = self.get_clock().now()
+
+    def _gate_active(self):
+        """현재 GPS 게이팅을 적용해야 하는가(순수 gps_gate_active에 신선도 위임)."""
+        age = (None if self._turn_active_stamp is None else
+               (self.get_clock().now() - self._turn_active_stamp).nanoseconds * 1e-9)
+        return gps_gate_active(
+            self.gps_gate_enable, self._turn_active, age, self.gps_gate_timeout_s)
+
     def fix_callback(self, msg):
         self.rx_count += 1
 
@@ -335,6 +390,18 @@ class GpsEnuBridge(Node):
         odom.pose.pose.orientation.w = 1.0
 
         gps_var_x, gps_var_y, gps_var_z = gps_cov
+
+        # idea B 2단계: 회전 중이면 수평 공분산을 인플레해 EKF가 GPS를 무시(IMU+휠 DR).
+        # 수직(z)은 그대로 — 회전과 무관. 전환 시 1회 로깅(bag에 게이팅 구간 표시).
+        gate = self._gate_active()
+        gps_var_x, gps_var_y = inflate_horizontal_cov(
+            gps_var_x, gps_var_y, gate, self.gps_turn_covariance_m2)
+        if gate != self._gate_on:
+            self._gate_on = gate
+            self.get_logger().info(
+                'GPS 게이트 %s (회전 %s) → 수평 cov=%.0e'
+                % ('ON' if gate else 'OFF', 'IN' if gate else 'OUT',
+                   gps_var_x if gate else self.min_horizontal_covariance_m2))
 
         odom.pose.covariance[0] = gps_var_x
         odom.pose.covariance[7] = gps_var_y

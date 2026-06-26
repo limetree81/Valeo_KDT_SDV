@@ -14,8 +14,6 @@ ENU yaw(East=0, CCW+)로 변환해 sensor_msgs/Imu(orientation=yaw)로 발행한
   진북 heading   = 나침반 heading + declination_deg   (동편차 +)
   ENU yaw(도)    = 90 - 진북 heading + yaw_offset_deg  (East=0, CCW+)
                   ※ yaw_offset_deg 기본 90 = 센서 장착 보정(코드에 실제 가산됨).
-선언 부호/편차는 실외에서 GPS course heading(진북 ENU의 사실상 ground truth)과
-대조해 잠그는 것을 권장(파라미터로 노출).
 """
 import math
 

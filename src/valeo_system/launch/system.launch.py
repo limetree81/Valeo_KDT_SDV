@@ -40,6 +40,12 @@ def _setup(context, *args, **kwargs):
     odom_share = FindPackageShare("valeo_odom_bridge").perform(context)
     nodes = []
 
+    # [2026-06-24] manual_teleop:=true 면 자율 제어(pure_pursuit + obstacle_reaction)를
+    # 빼서 /path_tracker/cmd 를 비운다. 데모 때 별도 터미널의 ros_teleop.py 가 그 토픽을
+    # 직접 publish → can_bridge 가 0x010 단일 송신, can_uplink 가 모니터로 중계.
+    manual_teleop = LaunchConfiguration("manual_teleop").perform(context).strip().lower() in (
+        "1", "true", "yes", "on")
+
     # ----- sensors --------------------------------------------------------
     nodes.append(Node(
         package="sllidar_ros2", executable="sllidar_node", name="sllidar_node",
@@ -77,6 +83,11 @@ def _setup(context, *args, **kwargs):
             "max_horizontal_covariance_m2": float(s["gps_max_horizontal_covariance_m2"]),
             "max_vertical_covariance_m2": float(s["gps_max_vertical_covariance_m2"]),
             "max_datum_distance_m": float(s["gps_max_datum_distance_m"]),
+            # idea B 2단계: 회전 중 GPS 게이팅(DR). ★기본 OFF — GO/NO-GO+휠sanitizer 검증 후 true.
+            "gps_gate_enable": bool(s.get("gps_gate_enable", False)),
+            "gps_turn_covariance_m2": float(s.get("gps_turn_covariance_m2", 1.0e6)),
+            "gps_gate_timeout_s": float(s.get("gps_gate_timeout_s", 0.5)),
+            "turn_active_topic": s.get("turn_active_topic", "/route/turn_active"),
         }]))
     # 지자기 나침반(QMC5883L I2C) -> /imu/mag (절대 yaw). EKF global imu1로 융합.
     nodes.append(Node(
@@ -107,6 +118,17 @@ def _setup(context, *args, **kwargs):
             "gps_heading_timeout_ms": int(float(s["gps_heading_timeout_ms"])),
             "gps_heading_speed_threshold_mps": float(s["gps_heading_speed_threshold_mps"]),
             "gps_heading_max_accuracy_deg": float(s["gps_heading_max_accuracy_deg"]),
+            # 휠속 새니타이저(2026-06-21): dt 붕괴/비물리 속도 프레임 거부 → EKF 발산 방지.
+            "wheel_dt_min_s": float(s.get("wheel_dt_min_s", 0.004)),
+            "wheel_v_max_mps": float(s.get("wheel_v_max_mps", 3.0)),
+            # 런치부스트(정지마찰 깨기, 발차기 대체). ★boost 속도는 실차 튜닝값.
+            "launch_boost_enable": bool(s.get("launch_boost_enable", True)),
+            "launch_go_min_mps": float(s.get("launch_go_min_mps", 0.05)),
+            "launch_stall_speed_mps": float(s.get("launch_stall_speed_mps", 0.05)),
+            "launch_persist_s": float(s.get("launch_persist_s", 0.3)),
+            "launch_max_s": float(s.get("launch_max_s", 1.5)),
+            "launch_cooldown_s": float(s.get("launch_cooldown_s", 0.5)),
+            "launch_boost_mps": float(s.get("launch_boost_mps", 1.5)),
         }]))
 
     # ----- localization: dual EKF (reuse valeo_odom_bridge configs) -------
@@ -139,15 +161,45 @@ def _setup(context, *args, **kwargs):
                      "gps_lever_left_m": float(s.get("gps_lever_left_m", 0.0)),
                      "lane_correct_enable": bool(s.get("lane_correct_enable", True)),
                      "lane_dev_sign": float(s.get("lane_dev_sign", 1.0)),
+                     "lane_dev_offset": float(s.get("lane_dev_offset", 0.0)),
                      "lane_dev_timeout_s": float(s["lane_dev_timeout_s"]),
                      "lane_gap_hold_s": float(s.get("lane_gap_hold_s", 2.0)),
                      "lane_correct_max_m": float(s.get("lane_correct_max_m", 4.0)),
+                     "lane_correct_slew_rate_mps": float(
+                         s.get("lane_correct_slew_rate_mps", 2.0)),
+                     "jump_gate_enable": bool(s.get("jump_gate_enable", True)),
+                     "jump_gate_v_max_mps": float(s.get("jump_gate_v_max_mps", 1.0)),
+                     "jump_gate_margin_m": float(s.get("jump_gate_margin_m", 0.15)),
+                     "jump_gate_max_reject_count": int(
+                         s.get("jump_gate_max_reject_count", 10)),
+                     "jump_gate_wheel_v_max_mps": float(
+                         s.get("jump_gate_wheel_v_max_mps", 3.0)),
+                     "wheel_odom_topic": s.get("wheel_odom_topic", "/wheel/odom"),
+                     "route_constrain_enable": bool(
+                         s.get("route_constrain_enable", True)),
+                     "topology_path": expand(s.get("topology_path", "")),
+                     "reacquire_dist_m": float(s.get("reacquire_dist_m", 3.5)),
+                     "reacquire_debounce_s": float(
+                         s.get("reacquire_debounce_s", 1.0)),
+                     "reacquire_require_trusted_gps": bool(
+                         s.get("reacquire_require_trusted_gps", True)),
+                     "reacquire_min_speed_mps": float(
+                         s.get("reacquire_min_speed_mps", 0.2)),
                      "lane_correct_heading_max_error_deg": float(
                          s.get("lane_correct_heading_max_error_deg",
                                s.get("start_heading_max_error_deg", 90.0))),
                      "map_path": expand(s["map_path"]),
                      "map_offset_xy": [float(v) for v in s["map_offset_xy"]],
-                     "routable_layers": list(s.get("routable_layers", ["SEC01_2023_a2_link"]))}]))
+                     "routable_layers": list(s.get("routable_layers", ["SEC01_2023_a2_link"])),
+                     # heading 일관성 검출(botched-turn/회랑 이탈)
+                     "heading_consistency_enable": bool(
+                         s.get("heading_consistency_enable", True)),
+                     "heading_snap_full_deg": float(s.get("heading_snap_full_deg", 20.0)),
+                     "heading_snap_zero_deg": float(s.get("heading_snap_zero_deg", 35.0)),
+                     "corridor_departure_persist_s": float(
+                         s.get("corridor_departure_persist_s", 1.5)),
+                     "heading_consistency_min_speed_mps": float(
+                         s.get("heading_consistency_min_speed_mps", 0.2))}]))
 
     # 2단계 초기 자세(item 10): auto면 감시만, survey면 측량점+나침반으로 set_pose 고정.
     #   측량점 5179 -> map frame 변환에 맵의 EPSG:5179 원점이 필요 -> 맵 파일에서 읽는다.
@@ -173,32 +225,72 @@ def _setup(context, *args, **kwargs):
     nodes.append(Node(
         package="yolo_tracking", executable="yolo26_detector",
         name="yolo26_detector", output="screen", respawn=True, respawn_delay=2.0))
-    nodes.append(Node(
-        package="valeo_system", executable="perception_adapter_node",
-        name="perception_adapter_node", output="log"))
+    # composition_enable면 node_bundle(perception_adapter+kpi_logger)로 묶어 프로세스 오버헤드 절감.
+    if not s.get("composition_enable", False):
+        nodes.append(Node(
+            package="valeo_system", executable="perception_adapter_node",
+            name="perception_adapter_node", output="log"))
     # 정면 카메라 정지선 거리 prior(item 4): 저주기·sparse flow로 GPU 절약, /model_mode
     #   과부하면 쉰다. /landmark/station_prior 발행 -> hd_path 랜드마크 리셋 윈도우 좁힘.
-    nodes.append(Node(
-        package="valeo_system", executable="stopline_prior_node",
-        name="stopline_prior_node", output="log", respawn=True, respawn_delay=2.0,
-        parameters=[{"process_rate_hz": float(s.get("stopline_prior_rate_hz", 4.0))}]))
+    # depth가 station prior를 줄 때(depth_station_prior_enable)는 CV stopline_prior를 끈다
+    #   (둘 다 /landmark/station_prior 발행 -> 충돌). depth가 그 역할을 대체.
+    if not s.get("depth_station_prior_enable", False):
+        nodes.append(Node(
+            package="valeo_system", executable="stopline_prior_node",
+            name="stopline_prior_node", output="log", respawn=True, respawn_delay=2.0,
+            parameters=[{"process_rate_hz": float(s.get("stopline_prior_rate_hz", 4.0))}]))
+    # [2026-06-21] 전방 카메라 정지선 통과 백업검출(Pi 정지선의 보험). 중앙게이팅+회전억제로
+    #   좌/대향 차로·회전 직후 오검출 방지. /landmark/pass 발행 → hd_path가 Pi와 HD매칭+쿨다운 융합.
+    #   거리/네트/캘리브 불필요(경량). 실차 미검증이라 기본 OFF — 검증 후 true.
+    if s.get("jetson_stopline_backup_enable", False):
+        nodes.append(Node(
+            package="valeo_system", executable="stopline_cam_node",
+            name="stopline_cam_node", output="log", respawn=True, respawn_delay=2.0,
+            parameters=[{
+                "white_l_min": int(s.get("stopline_cam_white_l_min", 160)),
+                "band_cov_min": float(s.get("stopline_cam_band_cov_min", 0.40)),
+                "center_span_min": float(s.get("stopline_cam_center_span_min", 0.60)),
+                "turn_yaw_rate_thresh": float(s.get("stopline_cam_turn_yaw_rate", 0.15)),
+                "turn_hold_s": float(s.get("stopline_cam_turn_hold_s", 1.0)),
+                "process_rate_hz": float(s.get("stopline_cam_rate_hz", 10.0)),
+            }]))
+    # RT-MonoDepth-S(ms 메트릭) 라이브 종방향 거리 — 필드 테스트용(기본 모니터 전용).
+    #   depth_prior_enable로 on/off. station_prior_enable=False면 /perception/depth_forward_m만 발행
+    #   (제어/측위 미연결). depth_scale는 KITTI(5.4) 기준이라 필드 보정 대상.
+    if s.get("depth_prior_enable", False):
+        nodes.append(Node(
+            package="valeo_system", executable="depth_prior_node",
+            name="depth_prior_node", output="log", respawn=True, respawn_delay=2.0,
+            parameters=[{"process_rate_hz": float(s.get("depth_prior_rate_hz", 5.0)),
+                         "depth_scale": float(s.get("depth_scale", 5.4)),
+                         "station_prior_enable": bool(s.get("depth_station_prior_enable", False)),
+                         "onnx_path": s.get("depth_onnx_path",
+                                            "~/ros2_ws/RT-MonoDepth/rtmono_ms_640x192.onnx")}]))
     nodes.append(Node(
         package="lidar_perception", executable="lidar_clusterer_node",
         name="lidar_clusterer", output="log", parameters=[{
             "eps": float(s["dbscan_eps"]),
             "min_samples": int(s["dbscan_min_samples"]),
             "frame_id": s["frame_laser"],
+            "self_mask_front_m": float(s.get("lidar_self_mask_front_m", 0.5)),
+            "self_mask_half_width_m": float(
+                s.get("lidar_self_mask_half_width_m", 0.25)),
+            "drop_rear_points": bool(s.get("lidar_drop_rear_points", True)),
         }]))
-    nodes.append(Node(
-        package="lidar_perception", executable="occupancy_grid_node",
-        name="occupancy_grid", output="log", parameters=[{
-            "resolution": float(s["occupancy_resolution_m"]),
-            "l_occ": float(s["occupancy_l_occ"]),
-            "l_free": float(s["occupancy_l_free"]),
-            "clip": float(s["occupancy_clip"]),
-            "size_m": float(s["occupancy_size_m"]),
-            "frame_id": s["frame_laser"],
-        }]))
+    # [2026-06-21] occupancy_grid는 200×200 grid/scan으로 CPU ~35% 쓰지만 /occupancy_grid를
+    #   구독하는 노드가 없다(costmap 미완·TF deferred). 장애물 경로는 /lidar_obstacles→obstacle_reaction.
+    #   기본 OFF로 CPU 회수. costmap 사용 시 occupancy_grid_enable=true.
+    if s.get("occupancy_grid_enable", False):
+        nodes.append(Node(
+            package="lidar_perception", executable="occupancy_grid_node",
+            name="occupancy_grid", output="log", parameters=[{
+                "resolution": float(s["occupancy_resolution_m"]),
+                "l_occ": float(s["occupancy_l_occ"]),
+                "l_free": float(s["occupancy_l_free"]),
+                "clip": float(s["occupancy_clip"]),
+                "size_m": float(s["occupancy_size_m"]),
+                "frame_id": s["frame_laser"],
+            }]))
 
     # ----- planning (HD gate) ---------------------------------------------
     if s.get("hd_map_enabled", True):
@@ -212,6 +304,26 @@ def _setup(context, *args, **kwargs):
             "use_station_dr": bool(s.get("use_station_dr", True)),
             "station_reset_slew_frames": int(s.get("station_reset_slew_frames", 10)),
             "landmark_match_window_m": float(s.get("landmark_match_window_m", 8.0)),
+            "landmark_on_route_max_m": float(s.get("landmark_on_route_max_m", 4.0)),
+            "landmark_reset_backward_max_m": float(s.get("landmark_reset_backward_max_m", 3.0)),
+            "landmark_reset_forward_max_m": float(s.get("landmark_reset_forward_max_m", 3.0)),
+            # 데모 단발 종방향 리셋(첫 on-route 정지선에 1회 직접 앵커 후 latch). 범용 매칭 대체.
+            "landmark_single_shot_enable": bool(s.get("landmark_single_shot_enable", True)),
+            "landmark_single_shot_arm_window_m": float(s.get("landmark_single_shot_arm_window_m", 3.0)),
+            "station_ego_max_div_m": float(s.get("station_ego_max_div_m", 3.0)),
+            "ego_lon_reset_enable": bool(s.get("ego_lon_reset_enable", True)),
+            # idea B 회전 모드 비교기(관측전용 — turn_active/route_departure 발행만, 소비자 미배선).
+            # 임계는 bag 16:24 사전튜닝값. 실차 관측 후 common.yaml에서 재튜닝.
+            "turn_mode_enable": bool(s.get("turn_mode_enable", True)),
+            "turn_arm_deg": float(s.get("turn_arm_deg", 35.0)),
+            "turn_yaw_rate_on_dps": float(s.get("turn_yaw_rate_on_dps", 4.0)),
+            "turn_yaw_rate_ema_alpha": float(s.get("turn_yaw_rate_ema_alpha", 0.1)),
+            "turn_min_speed_mps": float(s.get("turn_min_speed_mps", 0.05)),
+            "turn_window_base_m": float(s.get("turn_window_base_m", 4.0)),
+            "turn_window_drift_rate": float(s.get("turn_window_drift_rate", 0.15)),
+            "turn_window_max_m": float(s.get("turn_window_max_m", 20.0)),
+            "turn_enter_persist_s": float(s.get("turn_enter_persist_s", 0.3)),
+            "route_departure_persist_s": float(s.get("route_departure_persist_s", 2.0)),
         }
         # Only pass route_link_ids when non-empty: an empty list has no inferable
         # element type and crashes ros2 launch param conversion. Empty -> the node
@@ -222,15 +334,18 @@ def _setup(context, *args, **kwargs):
         nodes.append(Node(
             package="hd_planning", executable="hd_path_node", name="hd_path_node",
             output="screen", parameters=[hd_params]))
-        nodes.append(Node(
-            package="hd_planning", executable="hd_map_viz", name="hd_map_viz_node",
-            output="log", parameters=[{
-                "map_path": expand(s["map_path"]),
-                "map_offset_xy": [float(v) for v in s["map_offset_xy"]],
-            }]))
+        # [2026-06-21] hd_map_viz는 rviz 마커 발행(13% CPU). 헤드리스 차량엔 불필요 →
+        #   viz_debug_enable로 게이트(rviz 디버깅 시에만 true).
+        if s.get("viz_debug_enable", False):
+            nodes.append(Node(
+                package="hd_planning", executable="hd_map_viz", name="hd_map_viz_node",
+                output="log", parameters=[{
+                    "map_path": expand(s["map_path"]),
+                    "map_offset_xy": [float(v) for v in s["map_offset_xy"]],
+                }]))
 
     # ----- control --------------------------------------------------------
-    nodes.append(Node(
+    pure_pursuit_node = Node(
         package="vehicle_control", executable="pure_pursuit_node",
         name="pure_pursuit_node", output="screen", parameters=[{
             "wheelbase_m": float(s["wheelbase_m"]),
@@ -246,6 +361,8 @@ def _setup(context, *args, **kwargs):
             "cte_kd": float(s["pp_cte_kd"]),
             "lookahead_min": float(s["pp_lookahead_min_m"]),
             "lookahead_max": float(s["pp_lookahead_max_m"]),
+            "pp_corner_clamp_turn_deg": float(s.get("pp_corner_clamp_turn_deg", 0.0)),
+            "pp_corner_clamp_min_ahead_m": float(s.get("pp_corner_clamp_min_ahead_m", 0.5)),
             "heading_gain": float(s.get("pp_heading_gain", 0.0)),
             "lane_follow_enable": bool(s.get("lane_follow_enable", False)),
             "lane_dev_sign": float(s.get("lane_dev_sign", 1.0)),
@@ -258,10 +375,12 @@ def _setup(context, *args, **kwargs):
             "maneuver_overtake_offset_m": float(s["maneuver_overtake_offset_m"]),
             "maneuver_ramp_m": float(s["maneuver_ramp_m"]),
             "maneuver_clear_after_m": float(s["maneuver_clear_after_m"]),
-        }]))
+            "maneuver_obstacle_latch_s": float(s["maneuver_obstacle_latch_s"]),
+            "maneuver_lookahead_min_m": float(s["maneuver_lookahead_min_m"]),
+        }])
 
     # safety gate: /path_tracker/cmd_raw -> obstacle_reaction -> /path_tracker/cmd(0x010 경로)
-    nodes.append(Node(
+    obstacle_reaction_node = Node(
         package="valeo_can_bridge", executable="obstacle_reaction_node",
         name="obstacle_reaction_node", output="screen", parameters=[{
             "stop_distance_m": float(s["obstacle_stop_distance_m"]),
@@ -269,8 +388,18 @@ def _setup(context, *args, **kwargs):
             "confidence_threshold": float(s["obstacle_confidence_threshold"]),
             "detection_timeout_s": float(s["obstacle_detection_timeout_s"]),
             "corridor_half_width_m": float(s["obstacle_corridor_half_width_m"]),
+            "yolo_corridor_half_width_m": float(
+                s.get("obstacle_yolo_corridor_half_width_m", 0.9)),
             "lidar_timeout_s": float(s["obstacle_lidar_timeout_s"]),
+            # 바닥/넓은면 반사 거부(전방 거리 계산): 같은거리대 y퍼짐>span = 바닥 → 장애물 아님.
+            "ground_y_span_m": float(s.get("obstacle_ground_y_span_m", 2.0)),
+            "ground_range_tol_m": float(s.get("obstacle_ground_range_tol_m", 0.25)),
+            "ground_reject_x_max_m": float(s.get("obstacle_ground_reject_x_max_m", 4.0)),
             "decel_limit_mps2": float(s.get("obstacle_decel_limit_mps2", 1.0)),
+            "obstacle_stop_enter_hold_s": float(
+                s.get("obstacle_stop_enter_hold_s", 0.25)),
+            "obstacle_emergency_dist_m": float(
+                s.get("obstacle_emergency_dist_m", 1.0)),
             "maneuver_side": s["maneuver_side"],
             "maneuver_nudge_offset_m": float(s["maneuver_nudge_offset_m"]),
             "maneuver_overtake_offset_m": float(s["maneuver_overtake_offset_m"]),
@@ -280,10 +409,18 @@ def _setup(context, *args, **kwargs):
             "maneuver_bubble_half_m": float(s["maneuver_bubble_half_m"]),
             "maneuver_trigger_distance_m": float(s["maneuver_trigger_distance_m"]),
             "maneuver_min_trigger_dist_m": float(s["maneuver_min_trigger_dist_m"]),
-        }]))
-    nodes.append(Node(
-        package="valeo_system", executable="control_debug_node",
-        name="control_debug_node", output="log"))
+            "person_no_avoid_range_m": float(
+                s.get("person_no_avoid_range_m", 5.0)),
+        }])
+    # 수동 teleop이 아니면 자율 제어 두 노드를 활성화. manual_teleop:=true 면 둘 다 제외.
+    if not manual_teleop:
+        nodes.append(pure_pursuit_node)
+        nodes.append(obstacle_reaction_node)
+    # [2026-06-21] control_debug는 디버그 텔레메트리(8% CPU). 헤드리스 차량엔 불필요 → 게이트.
+    if s.get("viz_debug_enable", False):
+        nodes.append(Node(
+            package="valeo_system", executable="control_debug_node",
+            name="control_debug_node", output="log"))
 
     # ----- safety ---------------------------------------------------------
     nodes.append(Node(
@@ -295,7 +432,9 @@ def _setup(context, *args, **kwargs):
             "to_lidar_lat_ms": float(s["fsm_to_lidar_latency_ms"]),
             "scan_timeout_ms": float(s["fsm_scan_timeout_ms"]),
             "camera_timeout_ms": float(s["fsm_camera_timeout_ms"]),
+            "sensor_fail_hold_s": float(s["fsm_sensor_fail_hold_s"]),
             "obstacle_input_timeout_s": float(s["fsm_obstacle_input_timeout_s"]),
+            "nudge_commit_grace_ticks": int(s["fsm_nudge_commit_grace_ticks"]),
             "event_log_path": s["fsm_event_log"],
         }],
         remappings=[("/system_metrics", "/perception/inference_latency_ms")]))
@@ -320,6 +459,7 @@ def _setup(context, *args, **kwargs):
             "stale_after_ms": float(s["lane_stale_after_ms"]),
             "hold_timeout_ms": float(s["lane_hold_timeout_ms"]),
             "max_lateral_speed_mmps": float(s["lane_max_lateral_speed_mmps"]),
+            "single_side_max_dev_mm": float(s.get("lane_single_side_max_dev_mm", 600.0)),
             "center_offset_m": float(s["lane_center_offset_m"]),
         }]))
     # Pi 랜드마크(정지선/횡단보도) 통과 이벤트 UDP -> /landmark/pass (item 3 station 리셋 소스).
@@ -365,20 +505,42 @@ def _setup(context, *args, **kwargs):
         parameters=[{"udp_port": int(s["rear_monitor_udp_port"])}]))
 
     stamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
-    nodes.append(Node(
-        package="valeo_system", executable="kpi_logger_node",
-        name="kpi_logger_node", output="screen", parameters=[{
-            "log_dir": s["kpi_log_dir"],
-            "period_s": float(s["kpi_log_period_s"]),
-            "run_stamp": stamp,
-        }]))
+    if not s.get("composition_enable", False):
+        nodes.append(Node(
+            package="valeo_system", executable="kpi_logger_node",
+            name="kpi_logger_node", output="screen", parameters=[{
+                "log_dir": s["kpi_log_dir"],
+                "period_s": float(s["kpi_log_period_s"]),
+                "run_stamp": stamp,
+            }]))
+    else:
+        # [2026-06-21 C] 경량 노드 컴포지션(POC): perception_adapter + kpi_logger를 한 프로세스로.
+        #   GIL상 CPU 바운드는 병렬화 안 되나(여기 노드는 가벼움) RAM/오버헤드 절감. 안전·무거운 노드 제외.
+        import yaml as _yaml
+        _bundle_params = {
+            "perception_adapter_node": {"ros__parameters": {}},
+            "kpi_logger_node": {"ros__parameters": {
+                "log_dir": s["kpi_log_dir"],
+                "period_s": float(s["kpi_log_period_s"]),
+                "run_stamp": stamp,
+            }},
+        }
+        _bf = os.path.join("/tmp", "node_bundle_params_%s.yaml" % stamp)
+        with open(_bf, "w") as _f:
+            _yaml.safe_dump(_bundle_params, _f)
+        nodes.append(Node(
+            package="valeo_system", executable="node_bundle",
+            name="node_bundle", output="log", parameters=[_bf]))
 
     # rosbag2 전체 녹화 (-a). 출력 디렉터리는 타임스탬프로 매번 새로 생성.
     if s.get("rosbag_record", False):
         bag_dir = os.path.join(os.path.expanduser(s["kpi_log_dir"]),
                                "rosbag_%s" % stamp)
+        # [2026-06-21] 고대역 토픽 추가 제외(CPU·디스크·RAM 절감): lidar_obstacles(PointCloud2),
+        #   tf(78Hz TFMessage). 둘 다 KPI 분석 비필수(replay는 ego_pose/odometry 사용).
         exclude_topics = (
-            r"^/(image_raw|scan|occupancy_grid|lidar_obstacle_markers|"
+            r"^/(image_raw|scan|occupancy_grid|lidar_obstacles|tf|"
+            r"lidar_obstacle_markers|"
             r"hd_map_markers|ego_marker|debug|control_debug|"
             r"pure_pursuit/debug|control_debug_text|jetson/network|"
             r"jetson/hardware)$"
@@ -406,5 +568,10 @@ def generate_launch_description():
             "config",
             default_value="~/ros2_ws/config/hw.yaml",
             description="Hardware overlay; overrides common.yaml."),
+        DeclareLaunchArgument(
+            "manual_teleop",
+            default_value="false",
+            description="true면 pure_pursuit+obstacle_reaction 제외 → ros_teleop.py가 "
+                        "/path_tracker/cmd 직접 publish(수동 데모)."),
         OpaqueFunction(function=_setup),
     ])

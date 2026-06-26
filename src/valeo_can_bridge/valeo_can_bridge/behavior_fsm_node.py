@@ -144,15 +144,32 @@ class BehaviorFSM:
     maneuver_status는 실행기(pure_pursuit)의 /maneuver/status
     (IDLE/PASS/RETURN/DONE). 기동 중(NUDGE/OVERTAKE)에는 진행도가 전이 근거다 —
     게이트가 버블 모드로 바뀌면 obstacle 미러가 즉시 False가 되므로 그것으로
-    "통과 완료"를 판단하면 안 된다. status 미수신(None/IDLE)이면 미러 기반
-    레거시 전이로 폴백한다(실행기 부재 시에도 교착 없음).
+    "통과 완료"를 판단하면 안 된다.
+
+    NUDGE/OVERTAKE 커밋: 일단 기동에 진입하면 복귀를 실행기의 PASS→RETURN→DONE에
+    위임한다. 장애물이 좁은 회랑에서 잠깐 빠졌다고(obstacle_present=False) 즉시
+    RESUME하던 레거시 폴백은 기동을 ~0.2초만에 깨, 실행기가 복귀 램프를 돌릴
+    틈조차 없게 만들었다(0623 실측: NUDGE dwell 중앙값 0.2s, status non-IDLE 1%).
+    그래서 폴백은 실행기 '부재'(status None=토픽 미수신)일 때만 즉시 적용하고,
+    실행기가 살아있으나(status IDLE) 아직 PASS 전이면 grace 동안 기동 시작을
+    기다린다 — grace를 넘겨도 시작 못 하고 장애물도 사라졌으면 교착 방지로 복귀.
     """
 
-    def __init__(self):
+    def __init__(self, commit_grace_ticks=5):
         self.state = "LANE_FOLLOW"
         # PASS 중 버블 정지 디바운스: 전이 직후 게이트가 아직 회랑 모드인 1주기의
         # 잔상 stop_active=True로 기동을 오중단하지 않도록 2회 연속을 요구한다.
         self._abort_streak = 0
+        # NUDGE/OVERTAKE 커밋 상태: _mnv_engaged(실행기가 PASS/RETURN에 도달했나),
+        # _commit_ticks(기동 진입 후 경과 tick). grace는 실행기가 PASS로 진입하길
+        # 기다리는 tick 수(평가주기 10Hz 기준 기본 5tick≈0.5s).
+        self._commit_grace_ticks = commit_grace_ticks
+        self._mnv_engaged = False
+        self._commit_ticks = 0
+
+    def _reset_commit(self):
+        self._mnv_engaged = False
+        self._commit_ticks = 0
 
     def update(self, obstacle_present=None, obstacle_candidate=None,
                opposite_lane_clear=None, nudge_possible=None,
@@ -172,23 +189,42 @@ class BehaviorFSM:
                 self.state = "RESUME"
             elif nudge_possible:
                 self.state = "NUDGE"
+                self._reset_commit()
             elif opposite_lane_clear:
                 self.state = "OVERTAKE"
+                self._reset_commit()
             # else: stop-and-wait (hold)
         elif self.state in ("NUDGE", "OVERTAKE"):
+            self._commit_ticks += 1
+            if maneuver_status in ("PASS", "RETURN"):
+                self._mnv_engaged = True   # 실행기 기동 확정 → 복귀까지 커밋
             if maneuver_status in ("RETURN", "DONE"):
                 self.state = "RESUME"
                 self._abort_streak = 0
+                self._reset_commit()
             elif maneuver_status == "PASS":
                 if obstacle_present:  # 기동 중 게이트 정지 = 버블 → 기동 중단
                     self._abort_streak += 1
                     if self._abort_streak >= 2:
                         self.state = "OBSTACLE_STOP"
                         self._abort_streak = 0
+                        self._reset_commit()
                 else:
                     self._abort_streak = 0
-            elif obstacle_present is False:  # 실행기 부재(레거시): 미러로 판단
-                self.state = "RESUME"
+            elif maneuver_status is None:
+                # 실행기 부재(/maneuver/status 미수신): 미러 기반 레거시 폴백
+                if obstacle_present is False:
+                    self.state = "RESUME"
+                    self._reset_commit()
+            else:
+                # maneuver_status == "IDLE": 실행기는 살아있으나 아직 기동 미시작.
+                # 커밋 — 좁은 회랑에서 장애물이 잠깐 빠졌다고 즉시 포기하지 않고
+                # grace 동안 실행기가 PASS로 진입(복귀 램프 확보)하길 기다린다.
+                # grace를 넘겨도 시작 못 하고 장애물도 사라졌으면 교착 방지로 복귀.
+                if (not self._mnv_engaged and obstacle_present is False
+                        and self._commit_ticks >= self._commit_grace_ticks):
+                    self.state = "RESUME"
+                    self._reset_commit()
         return self.state
 
 
@@ -212,12 +248,23 @@ class BehaviorFsmNode(Node):
         # 실패 진입은 즉시(안전), 복귀만 지연 — 프레임이 timeout 경계에서 깜빡일 때
         # 모드가 STOP/LIDAR_ONLY↔NORMAL로 채터링(실측 1252회/1130s)하던 것을 막는다.
         self.declare_parameter("sensor_recover_hold_s", 0.5)
+        # 카메라 실패 디바운스: camera_ok가 이 시간만큼 '연속' 끊겨야 LIDAR_ONLY floor를 건다.
+        # [2026-06-19] rosbag 분석: GPU는 idle(p50 1%)·FSM lat<150ms라 load 경로(NORMAL→LIGHT)는
+        # 죽어 있었고, NORMAL↔LIDAR_ONLY 플래핑(129회)은 전부 camera_ok floor였다. 근본은 CPU
+        # 포화(p50 83%, >85% 35%)로 camera_node(/image_raw v4l2)가 굶어 프레임이 간헐 200ms 두절.
+        # camera_timeout(200ms) 단독으론 경계 깜빡임에 즉시 floor가 걸린다 → 실패측도 디바운스.
+        # scan→STOP은 안전상 즉시 유지(fail_hold 미적용). 근본 CPU 포화는 별도 과제.
+        self.declare_parameter("sensor_fail_hold_s", 0.5)
         self.declare_parameter("eval_period_s", 0.1)
         self.declare_parameter("camera_topic", "/image_raw")  # 확인 필요: 실제 카메라 토픽명
         self.declare_parameter("dbc_path", "")
         # 장애물 입력(/obstacle_stop_active) 신선도. 게이트는 cmd 주기(20Hz)로 발행하므로
         # 1s 두절이면 알 수 없음(None) -> 행동 FSM은 현 상태 유지(지어내지 않음).
         self.declare_parameter("obstacle_input_timeout_s", 1.0)
+        # NUDGE/OVERTAKE 진입 후 실행기(pure_pursuit)가 PASS로 진입하길 기다리는
+        # grace tick 수(평가주기 10Hz 기준 5tick≈0.5s). 이 안에 장애물이 회랑서
+        # 빠져도 기동을 유지해 실행기가 복귀 램프를 돌리게 한다.
+        self.declare_parameter("nudge_commit_grace_ticks", 5)
         # 디스인게이지/fail-safe 이벤트 영속 CSV (report §3.5.2). 빈 문자열 = 비활성.
         self.declare_parameter("event_log_path", "~/valeo_kpi_logs/disengagements.csv")
 
@@ -229,10 +276,12 @@ class BehaviorFsmNode(Node):
             recover_temp_c=g("recover_temp_c"), recover_lat_ms=g("recover_lat_ms"),
             cooldown_s=g("cooldown_s"),
         )
-        self.behavior_fsm = BehaviorFSM()
+        self.behavior_fsm = BehaviorFSM(
+            commit_grace_ticks=int(g("nudge_commit_grace_ticks")))
         self.scan_timeout_s = g("scan_timeout_ms") / 1000.0
         self.camera_timeout_s = g("camera_timeout_ms") / 1000.0
         self.sensor_recover_hold_s = float(g("sensor_recover_hold_s"))
+        self.sensor_fail_hold_s = float(g("sensor_fail_hold_s"))
         self.obstacle_input_timeout_s = float(g("obstacle_input_timeout_s"))
         self.event_log_path = os.path.expanduser(g("event_log_path") or "")
         self._event_log_failed = False
@@ -344,33 +393,51 @@ class BehaviorFsmNode(Node):
             return None  # never received -> unknown (not a failure)
         return (self._now_s() - last_t) <= timeout_s
 
-    def _debounce_recover(self, key, raw_ok, now):
-        """센서 ok에 복귀 디바운스. 실패(False) 진입은 즉시, 복귀(True)는
-        sensor_recover_hold_s 동안 안정돼야 반영 → 경계 깜빡임에 의한 모드 채터링
-        방지. None(미수신)은 그대로 통과한다(미수신은 실패가 아니라 unknown)."""
+    def _debounce_recover(self, key, raw_ok, now, fail_hold_s=0.0):
+        """센서 ok 디바운스. 복귀(True)는 sensor_recover_hold_s 동안 안정돼야 반영.
+        실패(False)는 fail_hold_s 동안 '연속' 끊겨야 반영(fail_hold_s=0이면 즉시 — scan→STOP
+        은 안전상 즉시 유지). 경계에서 프레임이 깜빡일 때의 모드 채터링을 양방향으로 막는다.
+        None(미수신)은 그대로 통과(미수신은 실패가 아니라 unknown). ``since``는 진행 중인
+        전이(복귀 또는 실패)의 시작 시각 — 상태(st['ok'])가 반대 전이를 배타적으로 가른다."""
         if raw_ok is None:
             return None
-        st = self._sensor_state.setdefault(key, {"ok": True, "ok_since": None})
-        if not raw_ok:
-            st["ok"] = False
-            st["ok_since"] = None
+        st = self._sensor_state.setdefault(key, {"ok": True, "since": None})
+        if raw_ok:
+            if st["ok"]:
+                st["since"] = None
+                return True
+            if st["since"] is None:        # 복귀 안정화 시작
+                st["since"] = now
+            if now - st["since"] >= self.sensor_recover_hold_s:
+                st["ok"] = True
+                st["since"] = None
+                return True
+            return False  # 복귀 안정화 중 — 아직 실패로 유지(채터링 방지)
+        # raw_ok is False
+        if not st["ok"]:
+            st["since"] = None
             return False
-        if st["ok"]:
-            return True
-        if st["ok_since"] is None:
-            st["ok_since"] = now
-        if now - st["ok_since"] >= self.sensor_recover_hold_s:
-            st["ok"] = True
-            st["ok_since"] = None
-            return True
-        return False  # 복귀 안정화 중 — 아직 실패로 유지(채터링 방지)
+        if fail_hold_s <= 0.0:             # 즉시 실패(scan 등 안전 floor)
+            st["ok"] = False
+            st["since"] = None
+            return False
+        if st["since"] is None:            # 실패 디바운스 시작
+            st["since"] = now
+        if now - st["since"] >= fail_hold_s:
+            st["ok"] = False
+            st["since"] = None
+            return False
+        return True  # 실패 확정 전 — 아직 ok 유지(경계 깜빡임 무시)
 
     def _evaluate(self):
         now = self._now_s()
+        # scan→STOP은 안전상 즉시(fail_hold=0). camera→LIDAR_ONLY는 완만한 floor라 실패측도
+        # 디바운스(CPU 포화로 /image_raw가 간헐 두절될 때의 모드 플래핑 방지).
         scan_ok = self._debounce_recover(
             "scan", self._sensor_ok(self._last_scan_t, self.scan_timeout_s), now)
         camera_ok = self._debounce_recover(
-            "camera", self._sensor_ok(self._last_camera_t, self.camera_timeout_s), now)
+            "camera", self._sensor_ok(self._last_camera_t, self.camera_timeout_s), now,
+            fail_hold_s=self.sensor_fail_hold_s)
 
         mode, event = self.mode_fsm.update(
             now, gpu=self._gpu, cpu=self._cpu, temp=self._temp, lat=self._lat,

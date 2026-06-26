@@ -1,6 +1,6 @@
 ekf_filter_node:
   ros__parameters:
-    frequency: 50.0
+    frequency: 25.0    # [2026-06-21] 50→25: CPU 포화서 "Failed to meet update rate" 발생, 저속(0.83m/s)엔 충분
     sensor_timeout: 0.2
     two_d_mode: true
     publish_tf: true
@@ -37,4 +37,4 @@ ekf_filter_node:
     imu0_nodelay: true
     imu0_remove_gravitational_acceleration: false
 
-    print_diagnostics: true
+    print_diagnostics: false   # [2026-06-21] CPU 절감(매 사이클 진단 발행 불필요)

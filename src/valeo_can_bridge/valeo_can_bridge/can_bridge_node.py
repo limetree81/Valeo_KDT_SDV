@@ -52,6 +52,49 @@ def clamp_u8(value: int) -> int:
     return max(0, min(255, value))
 
 
+def wheel_sample_ok(dt, delta_s, dt_min_s, v_max_mps):
+    """휠속 새니타이저 결정. (ok, linear_x) 반환.
+
+    2026-06-21 bag분석: 후반주행 EKF 발산 근원은 엔코더 카운트가 아니라 CAN 콜백 버스트로 인한
+    dt 붕괴(1ms, 타임스탬프 역전 dt<0 포함) → linear_x=delta_s/dt 폭발(5~122 m/s, 거리는 정상 ~15mm).
+    dt<dt_min_s면 거부, dt 정상이어도 |linear_x|>v_max_mps면 비물리값으로 거부(백스톱).
+    """
+    if dt < dt_min_s:
+        return False, 0.0
+    linear_x = delta_s / dt
+    return abs(linear_x) <= v_max_mps, linear_x
+
+
+def launch_boost_mmps(cmd_mmps, wheel_speed_mps, stall_elapsed_s, enable, go_min_mmps,
+                      stall_speed_mps, persist_s, max_s, boost_mmps, cooldown_s=0.5):
+    """정지마찰(stiction) 깨는 일시 속도부스트 — 발차기 대체. 0x010 송신 직전 적용.
+
+    bag142126: LANE_FOLLOW에서 cmd>0인데 wheel~0가 최장 8.2s(저속 PWM이 정지마찰 못 깸). 부스트 =
+    멈춰서 명령은 가라는데 안 움직이면 일시적으로 속도를 올려 더 큰 PWM으로 마찰을 깨고, 움직이면
+    상류가 stall_elapsed를 리셋해 정상 복귀.
+
+    bag153603 재현: 1회성 부스트(1.5s 후 포기)가 8회 중 3회만 성공, 5회는 휠 0.00 유지→멈춤(발로
+    밀어야 재출발). 사람 발차기는 갈 때까지 반복하므로, 부스트도 'on(max_s)→off(cooldown_s)' 주기로
+    계속 재시도한다(단발 포기 금지). 휠이 움직이면 stall 조건이 깨져 자동 종료, 장애물이면 상류 cmd→0
+    으로 자동 비활성.
+
+    ★안전: cmd_mmps>=go_min(상류가 이미 '가라'=무장애물·무정지)일 때만 부스트한다 — 정지 의도일
+    땐 절대 안 건드림(estop·timeout은 cmd=0이라 자동 제외). 충족조건:
+      enable AND cmd>=go_min AND |wheel|<stall_speed(실제 정지) AND stall_elapsed>=persist
+      AND 현재 주기 위상이 'on' 구간(off=cooldown 구간엔 쉬며 휠속 피드백 확인).
+    반환: 부스트면 max(cmd, boost) mmps(같은 부호), 아니면 cmd 그대로. boost는 cmd 부호 따름."""
+    if not (enable and abs(cmd_mmps) >= go_min_mmps
+            and abs(wheel_speed_mps) < stall_speed_mps
+            and stall_elapsed_s >= persist_s):
+        return cmd_mmps
+    # persist 이후부터 on(max_s)→off(cooldown_s) 주기를 반복. off 구간은 쉬며 마찰 재정착/피드백 확인.
+    phase = (stall_elapsed_s - persist_s) % (max_s + cooldown_s)
+    if phase >= max_s:
+        return cmd_mmps
+    boosted = max(abs(cmd_mmps), abs(boost_mmps))
+    return boosted if cmd_mmps >= 0 else -boosted
+
+
 class CanBridgeNode(Node):
     def __init__(self):
         super().__init__("can_bridge_node")
@@ -72,6 +115,18 @@ class CanBridgeNode(Node):
         self.declare_parameter("gps_heading_timeout_ms", 500)
         self.declare_parameter("gps_heading_speed_threshold_mps", 0.5)
         self.declare_parameter("gps_heading_max_accuracy_deg", 15.0)
+        # 휠속 새니타이저(2026-06-21): dt 붕괴/비물리 속도 프레임을 EKF 입력 전에 거부.
+        self.declare_parameter("wheel_dt_min_s", 0.004)  # ESTIMATE: dt 붕괴 거부. nominal 12~20ms
+        self.declare_parameter("wheel_v_max_mps", 3.0)   # ESTIMATE: 백스톱. 설계max 1.39(5km/h), 실측 p99.9=2.7
+        # 런치부스트(정지마찰 깨기, 발차기 대체): 멈춰서 명령은 가라는데 안 움직이면 일시 속도↑.
+        # ★안전: cmd>=go_min(상류가 가라=무장애물)일 때만. estop·timeout(cmd=0)은 자동 제외.
+        self.declare_parameter("launch_boost_enable", True)
+        self.declare_parameter("launch_go_min_mps", 0.05)      # cmd 이 이상이어야 '가라' 명령
+        self.declare_parameter("launch_stall_speed_mps", 0.05)  # 휠 이 미만이면 정지(stall)
+        self.declare_parameter("launch_persist_s", 0.3)        # stall 이 시간 지속 후 부스트
+        self.declare_parameter("launch_max_s", 1.5)            # 한 펄스의 부스트 on 지속
+        self.declare_parameter("launch_cooldown_s", 0.5)       # 펄스 사이 off(쉼) 지속, 후 재시도
+        self.declare_parameter("launch_boost_mps", 1.5)        # 부스트 속도(마찰 깰 PWM). ★실차 튜닝
 
         self.can_channel = self.get_parameter("can_channel").value
         self.can_bitrate = int(self.get_parameter("can_bitrate").value)
@@ -100,6 +155,16 @@ class CanBridgeNode(Node):
         self.gps_heading_max_accuracy_rad = math.radians(max(
             0.0, float(self.get_parameter("gps_heading_max_accuracy_deg").value)
         ))
+        self.wheel_dt_min_s = float(self.get_parameter("wheel_dt_min_s").value)
+        self.wheel_v_max_mps = float(self.get_parameter("wheel_v_max_mps").value)
+        self.launch_boost_enable = bool(self.get_parameter("launch_boost_enable").value)
+        self.launch_go_min_mmps = float(self.get_parameter("launch_go_min_mps").value) * 1000.0
+        self.launch_stall_speed_mps = float(self.get_parameter("launch_stall_speed_mps").value)
+        self.launch_persist_s = float(self.get_parameter("launch_persist_s").value)
+        self.launch_max_s = float(self.get_parameter("launch_max_s").value)
+        self.launch_cooldown_s = float(self.get_parameter("launch_cooldown_s").value)
+        self.launch_boost_mmps = float(self.get_parameter("launch_boost_mps").value) * 1000.0
+        self._wheel_reject_count = 0
 
         self.odom_pub = self.create_publisher(Odometry, "/wheel/odom", 10)
         self.imu_pub = self.create_publisher(Imu, "/imu/data", 10)
@@ -136,6 +201,8 @@ class CanBridgeNode(Node):
         self.command_period_s = max(0.001, int(self.get_parameter("command_period_ms").value) / 1000.0)
         self.command_timeout_s = max(0.0, int(self.get_parameter("command_timeout_ms").value) / 1000.0)
         self._last_cmd = None
+        self._latest_wheel_speed = 0.0   # 런치부스트 stall 판정용(publish_odom서 갱신)
+        self._stall_since = None         # 정지+가라명령 지속 시작 시각
         self._last_cmd_time = None
         self._estop_latched = False
 
@@ -188,8 +255,6 @@ class CanBridgeNode(Node):
             return
 
         dt = (now - self.prev_odom_time).nanoseconds * 1e-9
-        if dt <= 0.0:
-            dt = 1e-3
 
         delta_left = left_count - self.prev_left_count
         delta_right = right_count - self.prev_right_count
@@ -219,16 +284,26 @@ class CanBridgeNode(Node):
         self.x += delta_s * math.cos(self.yaw)
         self.y += delta_s * math.sin(self.yaw)
 
-        linear_x = delta_s / dt
-        angular_z = self.latest_gyro_z if self.latest_imu_yaw is not None else delta_yaw_enc / dt
-
         self.prev_left_count = left_count
         self.prev_right_count = right_count
         self.prev_odom_time = now
 
+        # 새니타이저: dt 붕괴/비물리 속도 프레임은 발행 스킵. 위치·yaw·카운트·시간은 위에서
+        # 갱신됨(카운트 유효) → EKF는 prediction으로 coast, 가짜속도 미반영.
+        ok, linear_x = wheel_sample_ok(
+            dt, delta_s, self.wheel_dt_min_s, self.wheel_v_max_mps)
+        if not ok:
+            self._wheel_reject_count += 1
+            if self._wheel_reject_count % 50 == 1:
+                self.get_logger().warning(
+                    f"wheel odom sanitized (dt collapse/spike); reject#{self._wheel_reject_count}")
+            return
+
+        angular_z = self.latest_gyro_z if self.latest_imu_yaw is not None else delta_yaw_enc / dt
         self.publish_odom(now, linear_x, angular_z)
 
     def publish_odom(self, stamp, linear_x: float, angular_z: float):
+        self._latest_wheel_speed = abs(linear_x)   # 런치부스트 stall 판정용
         msg = Odometry()
         msg.header.stamp = stamp.to_msg()
         msg.header.frame_id = self.odom_frame_id
@@ -379,6 +454,29 @@ class CanBridgeNode(Node):
             speed_mmps = 0
             steering_x100 = 0
             driving_state = 4
+
+        # 런치부스트(정지마찰 깨기): 명령은 '가라'(speed>=go_min, 즉 무장애물·무timeout)인데 휠이
+        # 정지면, stall 지속시간 누적 후 일시 속도↑로 마찰을 깬다. 움직이면 stall 타이머 리셋.
+        now = self.get_clock().now()
+        commanded_go = (abs(speed_mmps) >= self.launch_go_min_mmps
+                        and self._latest_wheel_speed < self.launch_stall_speed_mps)
+        if commanded_go:
+            if self._stall_since is None:
+                self._stall_since = now
+            stall_elapsed = (now - self._stall_since).nanoseconds * 1e-9
+        else:
+            self._stall_since = None
+            stall_elapsed = 0.0
+        boosted = launch_boost_mmps(
+            speed_mmps, self._latest_wheel_speed, stall_elapsed,
+            self.launch_boost_enable, self.launch_go_min_mmps, self.launch_stall_speed_mps,
+            self.launch_persist_s, self.launch_max_s, self.launch_boost_mmps,
+            self.launch_cooldown_s)
+        if boosted != speed_mmps:
+            self.get_logger().warn(
+                "런치부스트: cmd %dmm/s 정지마찰(휠%.2f, stall %.1fs) → %dmm/s"
+                % (speed_mmps, self._latest_wheel_speed, stall_elapsed, int(boosted)))
+        speed_mmps = int(boosted)
 
         self.send_control(speed_mmps, steering_x100, driving_state, control_flag)
 

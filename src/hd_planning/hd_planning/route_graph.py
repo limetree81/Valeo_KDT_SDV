@@ -124,38 +124,36 @@ def nearest_link(links, pt, heading_rad=None, max_heading_error_rad=None):
     return best_id
 
 
-def route_link_ids(links, ego_xy, goal_xy, eps=1.0, topology=None,
-                   lane_adjacency=None, lane_penalty=0.0,
-                   start_heading_rad=None, start_max_heading_error_rad=None):
-    """Ordered link ids from the link nearest ``ego`` to the link nearest ``goal``.
+def nearest_links(links, pt, heading_rad=None, max_heading_error_rad=None):
+    """Link ids sorted by perp distance to ``pt`` (nearest first), heading-gated.
 
-    Dijkstra over the link graph, edge weight = the entered link's length. When
-    ``topology`` (``{id: (fromnode, tonode)}``) is given the graph is DIRECTED
-    (one-way headings respected), with ``lane_adjacency`` adding lane-change edges;
-    otherwise it falls back to the geometry-only UNDIRECTED graph. ``lane_penalty``
-    (metres) is added to each lane-change edge so the route prefers staying in lane
-    when a through path of similar length exists (turns at junctions are through
-    edges and are never penalised). Raises ``ValueError`` if ``goal``'s link is
-    unreachable from ``ego``'s link (disconnected, or no legal directed path).
+    Returns ``[(dist, id), ...]``. Used to pick start-link CANDIDATES: the single
+    geometrically-nearest link can be a directed dead-end stub (a turn pocket or a
+    one-way lane whose tonode has no successor), from which Dijkstra reaches nothing
+    even though a through lane 2-3 m away reaches the goal. ``route_link_ids`` walks
+    these nearest-first and uses the first one that can actually reach the goal.
     """
-    start = nearest_link(
-        links, ego_xy,
-        heading_rad=start_heading_rad,
-        max_heading_error_rad=start_max_heading_error_rad,
-    )
-    goal = nearest_link(links, goal_xy)
-    if start == goal:
-        return [start]
+    out = []
+    gate = heading_rad is not None and max_heading_error_rad is not None
+    for lid, pts in links.items():
+        if len(pts) < 2:
+            continue
+        proj = geom.project_point(pts, pt[0], pt[1])
+        if gate:
+            lane_heading = _heading_at_projection(pts, proj)
+            if abs(_wrap_pi(heading_rad - lane_heading)) > max_heading_error_rad:
+                continue
+        out.append((proj["dist"], lid))
+    out.sort()
+    return out
 
-    if topology is not None:
-        adj = build_directed_graph(topology, lane_adjacency)
-    else:
-        # Undirected fallback: normalise to the (neighbour, is_lane_change) shape.
-        und, _ = build_link_graph(links, eps)
-        adj = {lid: [(m, False) for m in nbrs] for lid, nbrs in und.items()}
-    lengths = {lid: geom.polyline_length(pts) for lid, pts in links.items()}
 
-    # cost[lid] = shortest distance to *finish traversing* lid from start.
+def _dijkstra(adj, lengths, start, goal, lane_penalty):
+    """Shortest link sequence start->goal over ``adj``, or None if goal unreachable.
+
+    ``adj[lid] -> [(neighbour, is_lane_change), ...]``; entering a link costs its
+    length plus ``lane_penalty`` on lane-change edges. ``start == goal`` -> [start].
+    """
     dist = {start: 0.0}
     prev = {start: None}
     pq = [(0.0, start)]
@@ -171,12 +169,8 @@ def route_link_ids(links, ego_xy, goal_xy, eps=1.0, topology=None,
                 dist[nxt] = nd
                 prev[nxt] = lid
                 heapq.heappush(pq, (nd, nxt))
-
     if goal not in prev:
-        raise ValueError(
-            "no route: link %r unreachable from %r (disconnected graph)"
-            % (goal, start)
-        )
+        return None
     seq = []
     cur = goal
     while cur is not None:
@@ -184,3 +178,57 @@ def route_link_ids(links, ego_xy, goal_xy, eps=1.0, topology=None,
         cur = prev[cur]
     seq.reverse()
     return seq
+
+
+def route_link_ids(links, ego_xy, goal_xy, eps=1.0, topology=None,
+                   lane_adjacency=None, lane_penalty=0.0,
+                   start_heading_rad=None, start_max_heading_error_rad=None,
+                   start_candidates=1, start_candidate_max_m=15.0):
+    """Ordered link ids from a link near ``ego`` to the link nearest ``goal``.
+
+    Dijkstra over the link graph, edge weight = the entered link's length. When
+    ``topology`` (``{id: (fromnode, tonode)}``) is given the graph is DIRECTED
+    (one-way headings respected), with ``lane_adjacency`` adding lane-change edges;
+    otherwise it falls back to the geometry-only UNDIRECTED graph. ``lane_penalty``
+    (metres) is added to each lane-change edge so the route prefers staying in lane.
+
+    The single nearest start link can be a directed dead-end stub (reaches nothing),
+    so up to ``start_candidates`` nearest links within ``start_candidate_max_m`` are
+    tried nearest-first; the first from which ``goal`` is reachable wins. Raises
+    ``ValueError`` if ``goal`` is unreachable from every candidate start.
+    """
+    goal = nearest_link(links, goal_xy)
+    cands = nearest_links(
+        links, ego_xy,
+        heading_rad=start_heading_rad,
+        max_heading_error_rad=start_max_heading_error_rad,
+    )
+    if not cands:
+        if start_heading_rad is not None:
+            raise ValueError("no usable links to snap to after heading gate")
+        raise ValueError("no usable links to snap to")
+    # nearest-first candidates within the distance cap (always keep at least the nearest).
+    starts = [lid for i, (d, lid) in enumerate(cands)
+              if i < max(1, start_candidates) and d <= start_candidate_max_m]
+    if not starts:
+        starts = [cands[0][1]]
+
+    if topology is not None:
+        adj = build_directed_graph(topology, lane_adjacency)
+    else:
+        # Undirected fallback: normalise to the (neighbour, is_lane_change) shape.
+        und, _ = build_link_graph(links, eps)
+        adj = {lid: [(m, False) for m in nbrs] for lid, nbrs in und.items()}
+    lengths = {lid: geom.polyline_length(pts) for lid, pts in links.items()}
+
+    last_start = starts[0]
+    for start in starts:
+        last_start = start
+        seq = _dijkstra(adj, lengths, start, goal, lane_penalty)
+        if seq is not None:
+            return seq
+
+    raise ValueError(
+        "no route: link %r unreachable from %r (disconnected graph)"
+        % (goal, last_start)
+    )

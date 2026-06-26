@@ -41,6 +41,27 @@ def test_scan_to_xy_empty():
     assert xy.shape == (0, 2)
 
 
+# --- filter_self_points ---------------------------------------------------
+
+def test_filter_self_points_drops_rear_and_near_vehicle_box():
+    pts = np.array([
+        [-1.0, 0.0],   # rear
+        [0.3, 0.0],    # vehicle body box
+        [0.3, 0.3],    # near but outside body half-width
+        [2.0, 0.0],    # far centreline obstacle
+    ])
+    filtered = clustering.filter_self_points(
+        pts, front_m=0.5, half_width_m=0.25, drop_rear=True)
+    np.testing.assert_allclose(filtered, np.array([[0.3, 0.3], [2.0, 0.0]]))
+
+
+def test_filter_self_points_can_keep_rear_when_configured():
+    pts = np.array([[-1.0, 0.0], [0.3, 0.0], [2.0, 0.0]])
+    filtered = clustering.filter_self_points(
+        pts, front_m=0.5, half_width_m=0.25, drop_rear=False)
+    np.testing.assert_allclose(filtered, np.array([[-1.0, 0.0], [2.0, 0.0]]))
+
+
 # --- cluster_points -------------------------------------------------------
 
 def _blob(cx, cy, n=8, spread=0.05, seed=0):

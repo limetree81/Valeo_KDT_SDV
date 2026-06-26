@@ -11,7 +11,7 @@ import pytest
 import rclpy
 from nav_msgs.msg import Odometry
 from sensor_msgs.msg import PointCloud2
-from std_msgs.msg import Float32, Int32MultiArray
+from std_msgs.msg import Float32, Float32MultiArray, Int32, Int32MultiArray
 
 from valeo_can_bridge.can_codec import CanCodec
 from valeo_can_bridge.can_uplink_node import CanUplinkNode
@@ -81,6 +81,45 @@ def test_vehicle_status_carries_real_speed(node_and_rx):
     msg = rx.recv(timeout=1.0)
     assert msg.arbitration_id == 0x101
     assert c.decode(0x101, msg.data)[1]["Vehicle_Speed"] == 0.53
+
+
+def test_vehicle_status_relays_driving_state_and_control_enable(node_and_rx):
+    # /path_tracker/cmd가 driving_state/control_flag를 싣고 오는데 0x101이 0
+    # placeholder로 송신되던 회귀(= UI 런/경로계획 지표가 영영 NO DATA)를 잡는다.
+    n, rx, c = node_and_rx
+    odom = Odometry(); odom.twist.twist.linear.x = 0.42
+    n._on_wheel_odom(odom)
+    # layout: [speed_mmps, steering_deg, driving_state, control_flag]
+    # driving_state=2 (Autonomous, DBC enum), control_flag=0 (NORMAL → Enable).
+    n._on_path_tracker_cmd(Float32MultiArray(data=[420.0, -3.0, 2.0, 0.0]))
+    assert n._try_send("Vehicle_Status") is True
+    msg = rx.recv(timeout=1.0)
+    assert msg is not None and msg.arbitration_id == 0x101
+    _, dec = c.decode(0x101, msg.data)
+    assert dec["Driving_State"] == "Autonomous"   # was stuck at 0=Idle
+    assert dec["Control_Enable"] == "Enable"       # NORMAL flag → Enable
+
+
+def test_system_resource_camera_status_counts_online_cams(node_and_rx):
+    # lane_fusion이 센 신선 카메라 수(2) -> 0x103 Camera_Status 비트수=2. 항상 0이던 회귀 차단.
+    n, rx, c = node_and_rx
+    n._jetson_system = {"ram_percent": 40.0}
+    n._on_cams_online(Int32(data=2))
+    assert n._try_send("System_Resource") is True
+    msg = rx.recv(timeout=1.0)
+    assert msg is not None and msg.arbitration_id == 0x103
+    _, dec = c.decode(0x103, msg.data)
+    assert bin(int(dec["Camera_Status"])).count("1") == 2   # UI popcount = 2 cameras online
+
+
+def test_system_resource_camera_status_zero_without_cams(node_and_rx):
+    # /lane/cameras_online 미수신 -> Camera_Status 0(no data), 지어내지 않음.
+    n, rx, c = node_and_rx
+    n._jetson_system = {"ram_percent": 40.0}
+    assert n._try_send("System_Resource") is True
+    msg = rx.recv(timeout=1.0)
+    _, dec = c.decode(0x103, msg.data)
+    assert int(dec["Camera_Status"]) == 0
 
 
 def test_no_input_means_no_frame(node_and_rx):
